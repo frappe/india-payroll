@@ -1,8 +1,9 @@
 import datetime
 
 import frappe
+from dateutil.relativedelta import relativedelta
 from frappe.query_builder.functions import Sum
-from frappe.utils import add_years, flt, getdate
+from frappe.utils import flt, getdate
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
 from india_payroll.india_payroll.utils import get_slip_ssa_values
@@ -23,9 +24,11 @@ PT_SALARY_COMPONENT = "Professional Tax"
 #     list of {"effective_from": "YYYY-MM-DD", ...} overrides applied to
 #     salary slips starting on or after that date
 #   special_rules (optional):
-#     women_exemption_upto : women earning ≤ this value are fully exempt
-#     senior_citizen_exempt_age : employees of this age or older on the
-#                                 slip's end date are fully exempt
+#     women_exemption_upto        : women earning ≤ this value are fully exempt
+#     senior_citizen_exemption_age : employees who have attained this age by
+#                                    the end of the pay period are fully exempt
+#                                    (an age is attained on the day before the
+#                                    birthday)
 # ---------------------------------------------------------------------------
 STATE_PT_CONFIG = {
 	# ------------------------------------------------------------------
@@ -54,7 +57,8 @@ STATE_PT_CONFIG = {
 			{"upto": None, "amount": 200},
 		],
 		"special_rules": {
-			"senior_citizen_exempt_age": 65,
+			# Senior citizens aged 65 and above are exempt
+			"senior_citizen_exemption_age": 65,
 		},
 	},
 	"Jharkhand": {
@@ -73,6 +77,10 @@ STATE_PT_CONFIG = {
 			{"upto": 24999, "amount": 0},
 			{"upto": None, "amount": 200, "month_amounts": {2: 300}},
 		],
+		"special_rules": {
+			# Proviso to Section 3(2): senior citizens aged 60 and above are exempt
+			"senior_citizen_exemption_age": 60,
+		},
 	},
 	"Madhya Pradesh": {
 		"frequency": "monthly",
@@ -97,6 +105,8 @@ STATE_PT_CONFIG = {
 		"special_rules": {
 			# Women earning up to this monthly gross are fully exempt
 			"women_exemption_upto": 25000,
+			# Section 27A: persons who have completed 65 years are exempt
+			"senior_citizen_exemption_age": 65,
 		},
 	},
 	"Meghalaya": {
@@ -254,7 +264,7 @@ def apply_professional_tax(doc, method=None) -> None:
 	payroll_month = getdate(doc.start_date).month
 
 	if _is_senior_citizen_exempt(state_config, date_of_birth, getdate(doc.end_date)):
-		pt_amount = 0
+		pt_amount = 0.0
 	elif state_config["frequency"] in ("half-yearly", "yearly"):
 		pt_amount = _compute_pt_periodic(doc, state_config)
 	else:
@@ -299,11 +309,19 @@ def _get_state_config(state: str, date: datetime.date) -> dict:
 
 
 def _is_senior_citizen_exempt(state_config: dict, date_of_birth, on_date: datetime.date) -> bool:
-	exempt_age = state_config.get("special_rules", {}).get("senior_citizen_exempt_age")
-	if not (exempt_age and date_of_birth):
+	"""
+	Return True if the state exempts senior citizens and the employee has
+	attained the exemption age on `on_date` (the end of the pay period).
+	Employees without a date of birth are not exempted.
+	"""
+	exemption_age = state_config.get("special_rules", {}).get("senior_citizen_exemption_age")
+	if not exemption_age or not date_of_birth:
 		return False
 
-	return add_years(getdate(date_of_birth), exempt_age) <= on_date
+	# In Indian law a person attains an age on the day preceding the
+	# anniversary of their birth (Prabhu Dayal Sesma v. State of Rajasthan, 1986)
+	age = relativedelta(on_date + datetime.timedelta(days=1), getdate(date_of_birth)).years
+	return age >= exemption_age
 
 
 def _compute_pt_monthly(gross_pay: float, state_config: dict, month: int, gender: str) -> float:
