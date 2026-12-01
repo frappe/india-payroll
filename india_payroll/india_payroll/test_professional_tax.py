@@ -3,6 +3,7 @@
 
 import frappe
 from erpnext.setup.doctype.employee.test_employee import make_employee
+from frappe.utils import getdate
 from hrms.payroll.doctype.salary_structure.salary_structure import make_salary_slip
 from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 	create_salary_structure_assignment,
@@ -60,6 +61,37 @@ class TestProfessionalTax(HRMSTestSuite):
 	def test_maharashtra_keeps_women_exemption_with_senior_citizen_rule(self):
 		self.assertEqual(_compute_pt_monthly(20000, STATE_PT_CONFIG["Maharashtra"], 4, "Female"), 0)
 		self.assertEqual(_compute_pt_monthly(30000, STATE_PT_CONFIG["Maharashtra"], 4, "Female"), 200)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_professional_tax": 1})
+	def test_gujarat_senior_citizen_salary_slip_has_no_professional_tax(self):
+		employee = make_employee(
+			"test_gujarat_pt_senior@indiapayroll.com",
+			company="_Test Company",
+			gender="Male",
+			date_of_birth="1961-04-20",
+		)
+		salary_structure = make_salary_structure(
+			"Test PT Salary Structure Gujarat Senior",
+			"Monthly",
+			employee=employee,
+			company="_Test Company",
+			currency="INR",
+		)
+		ssa = create_salary_structure_assignment(
+			employee,
+			salary_structure.name,
+			from_date="2026-04-01",
+			company="_Test Company",
+		)
+		frappe.db.set_value("Salary Structure Assignment", ssa.name, "employment_state", "Gujarat")
+
+		salary_slip = make_salary_slip(salary_structure.name, employee=employee, posting_date="2026-04-01")
+		salary_slip.start_date = "2026-04-01"
+		salary_slip.end_date = "2026-04-30"
+		salary_slip.insert()
+
+		self.assertGreaterEqual(salary_slip.gross_pay, 12000)
+		self.assertFalse([d for d in salary_slip.deductions if d.salary_component == "Professional Tax"])
 
 	def test_monthly_state_slabs(self):
 		cases = (
