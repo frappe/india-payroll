@@ -89,6 +89,12 @@ _TEST_EMAILS = [
 	"test_epf_employer_ctc@indiapayroll.com",
 	"test_epf_employer_not_applicable@indiapayroll.com",
 	"test_epf_employer_structure_rows@indiapayroll.com",
+<<<<<<< HEAD
+=======
+	"test_epf_eps_member@indiapayroll.com",
+	"test_epf_eps_age_58@indiapayroll.com",
+	"test_epf_ncp_joiner_absent@indiapayroll.com",
+>>>>>>> 8b52f75 (fix(epf): count days outside employment in NCP days and round ECR values half up)
 ]
 
 
@@ -669,6 +675,57 @@ class TestEPF(HRMSTestSuite):
 		self.assertEqual(row["epf_wages"], min(paid_wage, EPF_PREVIOUS_WAGE_CEILING))
 		self.assertEqual(slip_epf, row["employee_epf"])
 		self.assertEqual(slip_epf, _epfo_round(flt(row["epf_wages"]) * EPF_EMPLOYEE_RATE))
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{
+			"enable_epf": 1,
+			"enable_professional_tax": 0,
+			"enable_esic": 0,
+			"enable_lwf": 0,
+			"payroll_based_on": "Attendance",
+			"consider_unmarked_attendance_as": "Present",
+			"include_holidays_in_total_working_days": 1,
+		},
+	)
+	def test_ncp_days_keep_days_before_joining_with_an_absence(self):
+		"""Joined 15 June with one absent day: 14 days before joining + 1 absent = 15 NCP days."""
+		from india_payroll.india_payroll.report.employee_provident_fund_register.employee_provident_fund_register import (
+			execute,
+		)
+
+		employee, slip = self._make_lop_salary_slip(
+			"test_epf_ncp_joiner_absent@indiapayroll.com",
+			"Test EPF NCP Joiner Structure",
+			15_000.0,
+			lop_days=(22,),
+		)
+		frappe.db.set_value("Employee", employee, "date_of_joining", "2026-06-15")
+		slip.insert()
+		slip.submit()
+
+		self.assertEqual(slip.absent_days, 1)
+		self.assertEqual(slip.payment_days, 15)
+
+		filters = frappe._dict({"company": "_Test Company", "from_year": 2026, "month": "June"})
+		row = next(r for r in execute(filters)[1] if r["employee"] == employee)
+		self.assertEqual(row["ncp_days"], 15)
+
+	def test_ecr_rounds_half_up(self):
+		from india_payroll.india_payroll.report.employee_provident_fund_register.employee_provident_fund_register import (
+			_fmt_int,
+		)
+
+		for value, expected in (
+			(0.5, "1"),
+			(1.5, "2"),
+			(2.5, "3"),
+			(11.5, "12"),
+			(2.4, "2"),
+			(1249.5, "1250"),
+		):
+			with self.subTest(value=value):
+				self.assertEqual(_fmt_int(value), expected)
 
 	@HRMSTestSuite.change_settings(
 		"Payroll Settings",
