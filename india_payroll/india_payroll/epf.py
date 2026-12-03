@@ -5,11 +5,8 @@ import datetime
 import re
 
 import frappe
-<<<<<<< HEAD
-from frappe.utils import date_diff, flt, getdate
-=======
 from frappe.utils import add_days, add_years, date_diff, flt, getdate, nowdate
->>>>>>> 39331b1 (fix: keep EPS for EPS members above the wage ceiling)
+
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
 from india_payroll.india_payroll.utils import get_slip_ssa_values
@@ -254,9 +251,6 @@ def cap_pf_wage(pf_wage, ceilings) -> float:
 	return flt(sum(min(flt(pf_wage), ceiling) * share for ceiling, share in ceilings), 2)
 
 
-<<<<<<< HEAD
-def get_eps_wage(pf_wage, ceilings) -> float:
-=======
 def get_employer_epf_split(
 	pf_wage, ceilings, *, contribute_on_actual=False, eps_member=False, eps_ceilings=None
 ) -> frappe._dict:
@@ -337,7 +331,6 @@ def _get_config_ceilings(config) -> list[tuple[float, float]]:
 
 
 def get_eps_wage(pf_wage, ceilings, *, eps_member=False) -> float:
->>>>>>> 39331b1 (fix: keep EPS for EPS members above the wage ceiling)
 	"""EPS wage for the period.
 
 	An EPS member (one on 1 Sept 2014, or one who joined EPF within the
