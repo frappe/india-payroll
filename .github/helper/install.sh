@@ -12,19 +12,24 @@ pip install frappe-bench
 
 INDIA_PAYROLL_BRANCH=${BRANCH_TO_CLONE:-develop}
 
-if [[ "$INDIA_PAYROLL_BRANCH" == "version-1" || "$INDIA_PAYROLL_BRANCH" == "version-1-hotfix" ]]; then
-    FRAPPE_BRANCH="version-15"
-    ERPNEXT_BRANCH="version-15"
-    HRMS_BRANCH="version-15"
-else
-    FRAPPE_BRANCH="develop"
-    ERPNEXT_BRANCH="develop"
-    HRMS_BRANCH="develop"
-fi
+resolve_branch() {
+    local repo="$1" candidate="$2"
+    if git ls-remote --exit-code --heads "https://github.com/frappe/${repo}" "$candidate" >/dev/null 2>&1; then
+        echo "$candidate"
+    else
+        echo "develop"
+    fi
+}
+
+FRAPPE_BRANCH="$(resolve_branch frappe "$INDIA_PAYROLL_BRANCH")"
+ERPNEXT_BRANCH="$(resolve_branch erpnext "$INDIA_PAYROLL_BRANCH")"
+HRMS_BRANCH="$(resolve_branch hrms "$INDIA_PAYROLL_BRANCH")"
+PAYMENTS_BRANCH="$(resolve_branch payments "$INDIA_PAYROLL_BRANCH")"
 
 echo "Using Frappe branch:      $FRAPPE_BRANCH"
 echo "Using ERPNext branch:     $ERPNEXT_BRANCH"
 echo "Using HRMS branch:        $HRMS_BRANCH"
+echo "Using Payments branch:    $PAYMENTS_BRANCH"
 echo "Using India Payroll branch: $INDIA_PAYROLL_BRANCH"
 
 git clone https://github.com/frappe/frappe --branch "$FRAPPE_BRANCH" --depth 1
@@ -56,7 +61,9 @@ sed -i 's/schedule:/# schedule:/g' Procfile
 sed -i 's/socketio:/# socketio:/g' Procfile
 sed -i 's/redis_socketio:/# redis_socketio:/g' Procfile
 
-bench get-app payments
+CI=Yes bench build --app frappe
+
+bench get-app https://github.com/frappe/payments --branch "$PAYMENTS_BRANCH"
 bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_BRANCH" --resolve-deps
 bench get-app https://github.com/frappe/hrms --branch "$HRMS_BRANCH"
 bench get-app india_payroll "${GITHUB_WORKSPACE}"
@@ -64,7 +71,6 @@ bench get-app india_payroll "${GITHUB_WORKSPACE}"
 bench setup requirements --dev
 
 bench start &>> ~/frappe-bench/bench_start.log &
-CI=Yes bench build --app frappe &
 bench --site test_site reinstall --yes
 
 bench --verbose --site test_site install-app hrms
