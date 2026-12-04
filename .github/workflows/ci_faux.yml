@@ -1,0 +1,24 @@
+name: Skipped Tests
+
+on:
+  pull_request:
+    paths:
+      - "**.css"
+      - "**.js"
+      - "**.md"
+      - "**.html"
+      - "**.csv"
+      - "**.po"
+      - "**.pot"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    name: Server
+
+    steps:
+      - name: Pass skipped tests unconditionally
+        run: "echo Skipped"

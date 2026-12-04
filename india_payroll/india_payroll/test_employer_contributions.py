@@ -12,7 +12,12 @@ from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 )
 from hrms.tests.utils import HRMSTestSuite
 
-from india_payroll.india_payroll.epf import EDLI_COMPONENT, EPF_ADMIN_COMPONENT, EPF_EMPLOYER_COMPONENT
+from india_payroll.india_payroll.epf import (
+	EDLI_COMPONENT,
+	EPF_ADMIN_COMPONENT,
+	EPF_EMPLOYER_COMPONENT,
+	EPS_COMPONENT,
+)
 from india_payroll.india_payroll.esi import (
 	EMPLOYER_ESI_RATE,
 	ESI_EMPLOYER_COMPONENT,
@@ -39,7 +44,7 @@ class TestEmployerContributions(HRMSTestSuite):
 		make_salary_component(_EARNINGS, False, ["_Test Company"])
 		frappe.db.set_single_value("Payroll Settings", "enable_esic", 1)
 
-	def _make_assignment(self, email, structure_name, base, other_details=None):
+	def _make_assignment(self, email, structure_name, base, other_details=None, from_date=None):
 		employee = make_employee(email, company="_Test Company")
 		structure = make_salary_structure(
 			structure_name,
@@ -51,11 +56,26 @@ class TestEmployerContributions(HRMSTestSuite):
 			other_details=other_details,
 		)
 		return create_salary_structure_assignment(
-			employee, structure.name, base=base, company="_Test Company", currency="INR"
+			employee,
+			structure.name,
+			from_date=from_date,
+			base=base,
+			company="_Test Company",
+			currency="INR",
 		)
 
 	def _employer_rows(self, ssa):
 		return ssa.get_evaluated_components()["employer_contributions"]
+
+	def _employer_amounts(self, ssa) -> dict:
+		return {r.salary_component: r.default_amount for r in self._employer_rows(ssa)}
+
+	def _make_epf_assignment(self, email, base, **config):
+		create_epf_components()
+		frappe.db.set_single_value("Payroll Settings", "enable_epf", 1)
+		ssa = self._make_assignment(email, f"CTC EPF {email}", base, from_date="2026-10-01")
+		ssa.update({"epf_applicable": 1, **config})
+		return ssa
 
 	def test_employer_esi_reaches_ctc(self):
 		base = 15_000.0
@@ -133,3 +153,22 @@ class TestEmployerContributions(HRMSTestSuite):
 		self.assertIn(EPF_EMPLOYER_COMPONENT, labels)
 		self.assertIn("Includes Statutory Contributions", ctc_row["fixed_components"])
 		self.assertAlmostEqual(ctc_row["yearly"], flt(ssa.ctc), places=2)
+
+	def test_eps_member_keeps_eps_above_the_revised_ceiling(self):
+		ssa = self._make_epf_assignment("ctc_epf_eps_member@indiapayroll.com", 30_000.0, eps_member=1)
+
+		amounts = self._employer_amounts(ssa)
+
+		self.assertEqual(amounts[EPS_COMPONENT], 2_083)
+		self.assertEqual(amounts[EPF_EMPLOYER_COMPONENT], 917)
+
+	def test_ctc_for_an_unsaved_employee(self):
+		ssa = self._make_epf_assignment("ctc_epf_unsaved@indiapayroll.com", 30_000.0, eps_member=1)
+		# a Job Offer prices an in-memory Employee, not a saved one's name
+		ssa.employee = frappe.new_doc("Employee")
+		ssa.employee.date_of_birth = "1960-01-01"
+
+		amounts = self._employer_amounts(ssa)
+
+		self.assertEqual(amounts.get(EPS_COMPONENT, 0), 0)
+		self.assertEqual(amounts[EPF_EMPLOYER_COMPONENT], 3_000)

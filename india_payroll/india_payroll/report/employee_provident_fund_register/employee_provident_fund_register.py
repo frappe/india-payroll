@@ -21,6 +21,7 @@ from india_payroll.india_payroll.epf import (
 	_epfo_round,
 	cap_pf_wage,
 	get_epf_wage_ceilings,
+	get_eps_ceilings,
 	get_eps_wage,
 	is_pf_wage_component,
 )
@@ -178,6 +179,7 @@ def get_data(filters):
 			Emp.designation,
 			Emp.date_of_joining,
 			Emp.relieving_date,
+			Emp.date_of_birth,
 		)
 		.where(SS.docstatus == 1)
 	)
@@ -204,10 +206,11 @@ def get_data(filters):
 			s.company,
 			s.salary_structure,
 			s.start_date,
-			["epf_applicable", "contribute_on_actual_pf_wage"],
+			["epf_applicable", "contribute_on_actual_pf_wage", "eps_member"],
 		)
 		s["epf_applicable"] = ssa.get("epf_applicable")
 		s["contribute_on_actual_pf_wage"] = ssa.get("contribute_on_actual_pf_wage")
+		s["eps_member"] = ssa.get("eps_member")
 
 	# Only employees opted into EPF on their assignment appear in the register.
 	slips = [s for s in slips if s.get("epf_applicable")]
@@ -231,17 +234,22 @@ def get_data(filters):
 		pf_wage_capped = cap_pf_wage(pf_wage, ceilings)
 		epf_base = pf_wage if contribute_on_actual else pf_wage_capped
 
-		# Post-1 Sept 2014 EPS rule: members whose PF wage > ceiling get no EPS.
-		eps_wages = get_eps_wage(pf_wage, ceilings)
+		eps_ceilings = get_eps_ceilings(
+			ceilings,
+			s.start_date,
+			s.end_date,
+			date_of_birth=s.date_of_birth,
+			joining_date=s.date_of_joining,
+			relieving_date=s.relieving_date,
+		)
+		eps_wages = get_eps_wage(pf_wage, eps_ceilings, eps_member=bool(s.get("eps_member")))
 		eps_contribution = _epfo_round(eps_wages * EPS_RATE)
 
 		employer_total = _epfo_round(epf_base * EPF_EMPLOYER_RATE)
 		employer_epf_diff = max(0, employer_total - eps_contribution)
 
-		ncp_days = flt(s.get("leave_without_pay")) + flt(s.get("absent_days"))
-		# Fallback when LOP isn't recorded directly: derive from payment vs working days.
-		if ncp_days == 0:
-			ncp_days = max(0.0, flt(s.get("total_working_days")) - flt(s.get("payment_days")))
+		# Includes LWP, absences and the days before joining or after relieving.
+		ncp_days = max(0.0, flt(s.get("total_working_days")) - flt(s.get("payment_days")))
 
 		data.append(
 			{
@@ -468,8 +476,8 @@ def _throw_missing_uan(employee_ids: list[str]) -> None:
 
 
 def _fmt_int(value) -> str:
-	"""ECR amounts are reported as whole rupees (EPFO rounds to nearest)."""
-	return str(round(flt(value)))
+	"""ECR amounts and NCP days are whole numbers, rounded half up as EPFO does."""
+	return str(_epfo_round(value))
 
 
 def _ecr_filename(filters: dict) -> str:
