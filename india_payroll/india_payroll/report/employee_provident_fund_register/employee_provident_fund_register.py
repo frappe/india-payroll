@@ -19,12 +19,9 @@ from india_payroll.india_payroll.epf import (
 	EPS_RATE,
 	VPF_COMPONENT,
 	_epfo_round,
-<<<<<<< HEAD
 	cap_pf_wage,
-=======
-	get_employer_epf_split,
->>>>>>> 8b52f75 (fix(epf): count days outside employment in NCP days and round ECR values half up)
 	get_epf_wage_ceilings,
+	get_eps_ceilings,
 	get_eps_wage,
 	is_pf_wage_component,
 )
@@ -182,6 +179,7 @@ def get_data(filters):
 			Emp.designation,
 			Emp.date_of_joining,
 			Emp.relieving_date,
+			Emp.date_of_birth,
 		)
 		.where(SS.docstatus == 1)
 	)
@@ -208,10 +206,11 @@ def get_data(filters):
 			s.company,
 			s.salary_structure,
 			s.start_date,
-			["epf_applicable", "contribute_on_actual_pf_wage"],
+			["epf_applicable", "contribute_on_actual_pf_wage", "eps_member"],
 		)
 		s["epf_applicable"] = ssa.get("epf_applicable")
 		s["contribute_on_actual_pf_wage"] = ssa.get("contribute_on_actual_pf_wage")
+		s["eps_member"] = ssa.get("eps_member")
 
 	# Only employees opted into EPF on their assignment appear in the register.
 	slips = [s for s in slips if s.get("epf_applicable")]
@@ -235,8 +234,15 @@ def get_data(filters):
 		pf_wage_capped = cap_pf_wage(pf_wage, ceilings)
 		epf_base = pf_wage if contribute_on_actual else pf_wage_capped
 
-		# Post-1 Sept 2014 EPS rule: members whose PF wage > ceiling get no EPS.
-		eps_wages = get_eps_wage(pf_wage, ceilings)
+		eps_ceilings = get_eps_ceilings(
+			ceilings,
+			s.start_date,
+			s.end_date,
+			date_of_birth=s.date_of_birth,
+			joining_date=s.date_of_joining,
+			relieving_date=s.relieving_date,
+		)
+		eps_wages = get_eps_wage(pf_wage, eps_ceilings, eps_member=bool(s.get("eps_member")))
 		eps_contribution = _epfo_round(eps_wages * EPS_RATE)
 
 		employer_total = _epfo_round(epf_base * EPF_EMPLOYER_RATE)
