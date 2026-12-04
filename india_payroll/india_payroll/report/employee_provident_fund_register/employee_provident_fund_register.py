@@ -21,8 +21,8 @@ from india_payroll.india_payroll.epf import (
 	_epfo_round,
 	cap_pf_wage,
 	get_epf_wage_ceilings,
-	get_eps_wage,
 	get_eps_ceilings,
+	get_eps_wage,
 	is_pf_wage_component,
 )
 from india_payroll.india_payroll.utils import get_effective_ssa_values
@@ -234,26 +234,19 @@ def get_data(filters):
 		pf_wage_capped = cap_pf_wage(pf_wage, ceilings)
 		epf_base = pf_wage if contribute_on_actual else pf_wage_capped
 
-		# Post-1 Sept 2014 EPS rule: members whose PF wage > ceiling get no EPS.
-		eps_wages = get_eps_wage(pf_wage, ceilings)
+		eps_ceilings = get_eps_ceilings(
+			ceilings,
+			s.start_date,
+			s.end_date,
+			date_of_birth=s.date_of_birth,
+			joining_date=s.date_of_joining,
+			relieving_date=s.relieving_date,
+		)
+		eps_wages = get_eps_wage(pf_wage, eps_ceilings, eps_member=bool(s.get("eps_member")))
 		eps_contribution = _epfo_round(eps_wages * EPS_RATE)
 
 		employer_total = _epfo_round(epf_base * EPF_EMPLOYER_RATE)
 		employer_epf_diff = max(0, employer_total - eps_contribution)
-		split = get_employer_epf_split(
-			pf_wage,
-			ceilings,
-			contribute_on_actual=bool(s.get("contribute_on_actual_pf_wage")),
-			eps_member=bool(s.get("eps_member")),
-			eps_ceilings=get_eps_ceilings(
-				ceilings,
-				s.start_date,
-				s.end_date,
-				date_of_birth=s.date_of_birth,
-				joining_date=s.date_of_joining,
-				relieving_date=s.relieving_date,
-			),
-		)
 
 		ncp_days = flt(s.get("leave_without_pay")) + flt(s.get("absent_days"))
 		# Fallback when LOP isn't recorded directly: derive from payment vs working days.
