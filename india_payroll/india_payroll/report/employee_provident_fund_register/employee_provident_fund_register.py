@@ -248,10 +248,8 @@ def get_data(filters):
 		employer_total = _epfo_round(epf_base * EPF_EMPLOYER_RATE)
 		employer_epf_diff = max(0, employer_total - eps_contribution)
 
-		ncp_days = flt(s.get("leave_without_pay")) + flt(s.get("absent_days"))
-		# Fallback when LOP isn't recorded directly: derive from payment vs working days.
-		if ncp_days == 0:
-			ncp_days = max(0.0, flt(s.get("total_working_days")) - flt(s.get("payment_days")))
+		# Includes LWP, absences and the days before joining or after relieving.
+		ncp_days = max(0.0, flt(s.get("total_working_days")) - flt(s.get("payment_days")))
 
 		data.append(
 			{
@@ -478,8 +476,8 @@ def _throw_missing_uan(employee_ids: list[str]) -> None:
 
 
 def _fmt_int(value) -> str:
-	"""ECR amounts are reported as whole rupees (EPFO rounds to nearest)."""
-	return str(round(flt(value)))
+	"""ECR amounts and NCP days are whole numbers, rounded half up as EPFO does."""
+	return str(_epfo_round(value))
 
 
 def _ecr_filename(filters: dict) -> str:
