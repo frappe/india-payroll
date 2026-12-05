@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import flt
 
 from india_payroll.india_payroll import epf, esi
-from india_payroll.india_payroll.utils import get_slip_ssa_values
+from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 CONTRIBUTION_SOURCES = (esi.get_employer_contributions, epf.get_employer_contributions)
 
@@ -82,7 +82,7 @@ def set_slip_employer_contributions(doc) -> None:
 			row for row in doc.employer_contributions if row.salary_component != component
 		]
 		if flt(amount) > 0 and frappe.db.exists("Salary Component", component):
-			doc.append("employer_contributions", {"salary_component": component, "amount": amount})
+			append_component_row(doc, "employer_contributions", component, amount)
 
 
 def get_components_left_out_of_offer() -> tuple[str, ...]:

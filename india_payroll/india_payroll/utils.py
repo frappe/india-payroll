@@ -2,6 +2,8 @@
 # License: GNU General Public License v3. See license.txt
 
 import frappe
+from frappe.utils import flt
+from hrms.payroll.doctype.salary_slip.salary_slip import get_salary_component_data
 
 
 def get_effective_ssa_values(
@@ -29,6 +31,16 @@ def get_effective_ssa_values(
 
 def get_slip_ssa_values(doc, fields: list[str]) -> "frappe._dict":
 	return get_effective_ssa_values(doc.employee, doc.company, doc.salary_structure, doc.end_date, fields)
+
+
+def append_component_row(doc, table: str, component: str, amount: float) -> None:
+	"""Add a statutory row to a salary slip table with the component's properties.
+
+	Rows added after the slip's validation miss Salary Detail's fetch_from values,
+	so flags like exempted_from_income_tax are copied from the component here.
+	"""
+	row = get_salary_component_data(component) or {"salary_component": component}
+	doc.append(table, {**row, "amount": flt(amount)})
 
 
 def get_slips_with_deduction(slip_names: list[str], components: list[str]) -> set[str]:
