@@ -6,7 +6,7 @@ from frappe.query_builder.functions import Sum
 from frappe.utils import flt, getdate
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
-from india_payroll.india_payroll.utils import get_slip_ssa_values
+from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 PT_SALARY_COMPONENT = "Professional Tax"
 
@@ -454,13 +454,7 @@ def _update_pt_in_salary_slip(doc, pt_amount: float) -> None:
 	doc.deductions = [d for d in doc.deductions if d.salary_component != PT_SALARY_COMPONENT]
 
 	if pt_amount > 0:
-		doc.append(
-			"deductions",
-			{
-				"salary_component": PT_SALARY_COMPONENT,
-				"amount": flt(pt_amount),
-			},
-		)
+		append_component_row(doc, "deductions", PT_SALARY_COMPONENT, pt_amount)
 
 
 def _slab_amount(salary: float, slabs: list[dict], month: int | None = None) -> float:
