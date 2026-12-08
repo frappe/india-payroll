@@ -8,6 +8,7 @@ from hrms.payroll.doctype.salary_slip.test_salary_slip import create_payroll_per
 from hrms.payroll.doctype.salary_structure.salary_structure import make_salary_slip
 from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 	create_salary_structure_assignment,
+	make_deduction_salary_component,
 	make_salary_structure,
 )
 from hrms.tests.utils import HRMSTestSuite
@@ -98,10 +99,19 @@ class TestProfessionalTax(HRMSTestSuite):
 	def test_professional_tax_reduces_taxable_income_in_old_regime(self):
 		payroll_period = create_payroll_period()
 		employee = make_employee("test_pt_old_regime@indiapayroll.com", company="_Test Company")
+		# Professional Tax comes only from India Payroll, not from the structure
+		deductions = [
+			row
+			for row in make_deduction_salary_component(
+				setup=True, test_tax=True, company_list=["_Test Company"]
+			)
+			if row["salary_component"] != "Professional Tax"
+		]
 		salary_structure = make_salary_structure(
 			"Test PT Salary Structure Old Regime",
 			"Monthly",
 			test_tax=True,
+			deductions=deductions,
 			employee=employee,
 			payroll_period=payroll_period,
 			company="_Test Company",

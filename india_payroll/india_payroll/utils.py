@@ -36,11 +36,12 @@ def get_slip_ssa_values(doc, fields: list[str]) -> "frappe._dict":
 def append_component_row(doc, table: str, component: str, amount: float) -> None:
 	"""Add a statutory row to a salary slip table with the component's properties.
 
-	Rows added after the slip's validation miss Salary Detail's fetch_from values,
-	so flags like exempted_from_income_tax are copied from the component here.
+	These rows are added inside validate, after Salary Detail's fetch_from values are
+	set, so flags like exempted_from_income_tax are copied from the component here.
+	HRMS's tax calculation subtracts additional_amount from exempted rows, so it must be 0.
 	"""
 	row = get_salary_component_data(component) or {"salary_component": component}
-	doc.append(table, {**row, "amount": flt(amount)})
+	doc.append(table, {**row, "amount": flt(amount), "additional_amount": 0})
 
 
 def get_slips_with_deduction(slip_names: list[str], components: list[str]) -> set[str]:
