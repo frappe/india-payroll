@@ -8,7 +8,7 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 from frappe.utils import getdate
 
 from india_payroll.boot import set_bootinfo
@@ -35,7 +35,7 @@ from india_payroll.india_payroll.tds.validators import (
 )
 
 
-class TestTDSValidators(FrappeTestCase):
+class TestTDSValidators(IntegrationTestCase):
 	def test_valid_pan(self):
 		self.assertTrue(is_valid_pan("ABCPK1234E"))
 		self.assertTrue(is_valid_pan("abcpk1234e"))  # case-insensitive
@@ -70,7 +70,7 @@ class TestTDSValidators(FrappeTestCase):
 		self.assertFalse(is_valid_deductee_pan(""))
 
 
-class TestFormCodes(FrappeTestCase):
+class TestFormCodes(IntegrationTestCase):
 	def test_old_act_keeps_legacy_codes(self):
 		# Periods before 1 April 2026 stay on the Income-tax Act 1961 form names.
 		self.assertEqual(form_code("24Q", "2025-26"), "24Q")
@@ -84,7 +84,7 @@ class TestFormCodes(FrappeTestCase):
 		self.assertEqual(form_code("27EQ", "2026-27"), "143")
 
 
-class TestJobStatusBuckets(FrappeTestCase):
+class TestJobStatusBuckets(IntegrationTestCase):
 	def test_documented_statuses_are_classified(self):
 		# Sandbox documents exactly these five job states.
 		for status in ("created", "queued", "in_progress"):
@@ -101,7 +101,7 @@ class TestJobStatusBuckets(FrappeTestCase):
 		self.assertNotIn("something_new", filing.SUCCESS_STATUSES)
 
 
-class TestErrorBodyDetection(FrappeTestCase):
+class TestErrorBodyDetection(IntegrationTestCase):
 	def test_envelope_code_over_200_is_an_error(self):
 		# Sandbox can return HTTP 200 with a 4xx code in the body.
 		self.assertTrue(SandboxTDSClient._is_error_body({"code": 422, "message": "bad"}))
@@ -112,7 +112,7 @@ class TestErrorBodyDetection(FrappeTestCase):
 		self.assertFalse(SandboxTDSClient._is_error_body({"data": {}}))
 
 
-class TestAwsRejectionDetection(FrappeTestCase):
+class TestAwsRejectionDetection(IntegrationTestCase):
 	def test_sigv4_complaint_is_recognised(self):
 		# AWS API Gateway answers an unmatched path by trying to parse the JWT as a
 		# SigV4 signature. It reads as an auth failure but means the path is wrong.
@@ -133,7 +133,7 @@ class TestAwsRejectionDetection(FrappeTestCase):
 		self.assertFalse(SandboxTDSClient._looks_like_aws_rejection(None))
 
 
-class TestCsiEndpoints(FrappeTestCase):
+class TestCsiEndpoints(IntegrationTestCase):
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import csi
 
@@ -315,7 +315,7 @@ class _TracesClient:
 		return self.responses.pop(0) if self.responses else {"code": 200}
 
 
-class TestTracesChallans(FrappeTestCase):
+class TestTracesChallans(IntegrationTestCase):
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import challans
 
@@ -491,7 +491,7 @@ class TestTracesChallans(FrappeTestCase):
 		self.assertEqual(masked["tan"], "MUMW03366G")
 
 
-class TestSecretMasking(FrappeTestCase):
+class TestSecretMasking(IntegrationTestCase):
 	def test_sensitive_values_masked(self):
 		masked = mask_sensitive(
 			{"x-api-key": "k", "x-api-secret": "s", "authorization": "tok", "x-api-version": "1.0.0"}
@@ -526,7 +526,7 @@ class TestSecretMasking(FrappeTestCase):
 			SENSITIVE_KEYS.add("foo")
 
 
-class TestTDSChallanValidation(FrappeTestCase):
+class TestTDSChallanValidation(IntegrationTestCase):
 	def _challan(self, **kw):
 		doc = frappe.new_doc("TDS Challan")
 		doc.update(
@@ -558,7 +558,7 @@ class TestTDSChallanValidation(FrappeTestCase):
 		doc.validate_breakup()  # should not raise
 
 
-class TestQuarterDateRange(FrappeTestCase):
+class TestQuarterDateRange(IntegrationTestCase):
 	def test_quarter_ranges(self):
 		# Indian financial year starting 1 April 2024.
 		cases = {
@@ -585,7 +585,7 @@ class _FakeDoc:
 		self._fields[key] = value
 
 
-class TestTxtRegenerationClears(FrappeTestCase):
+class TestTxtRegenerationClears(IntegrationTestCase):
 	def test_result_txt_clears_stale_downstream_artifacts(self):
 		doc = _FakeDoc(
 			txt_file="/old.txt",
@@ -615,7 +615,7 @@ class _FakeClient:
 		return _mock_file_bytes(url)
 
 
-class TestJobResponseParsing(FrappeTestCase):
+class TestJobResponseParsing(IntegrationTestCase):
 	def test_create_job_returns_presigned_upload_urls(self):
 		# Regression: the upload URL is `json_url`; missing it means the payload is
 		# never uploaded, so the job never leaves "created".
@@ -665,7 +665,7 @@ class TestJobResponseParsing(FrappeTestCase):
 		)
 
 
-class TestPollGuards(FrappeTestCase):
+class TestPollGuards(IntegrationTestCase):
 	def test_submitted_return_is_not_polled(self):
 		# Filing log rows are not allow-on-submit, so polling a submitted return would
 		# raise UpdateAfterSubmitError instead of quietly doing nothing.
@@ -732,7 +732,7 @@ class _PollClient:
 		return b"TXT"
 
 
-class TestPollClosesUnusableJobs(FrappeTestCase):
+class TestPollClosesUnusableJobs(IntegrationTestCase):
 	def _poll(self, doc, client):
 		with (
 			patch.object(filing.frappe, "get_doc", return_value=doc),
@@ -811,7 +811,7 @@ class _RecordingClient:
 		return self.status
 
 
-class TestPresignedUpload(FrappeTestCase):
+class TestPresignedUpload(IntegrationTestCase):
 	def test_s3_error_body_is_surfaced(self):
 		# A 403 SignatureDoesNotMatch must raise with the S3 body, not log as "uploaded".
 		client = SandboxTDSClient.__new__(SandboxTDSClient)
@@ -857,14 +857,14 @@ class _FakeSession:
 		return frappe._dict(status_code=self._status_code, text=self._text, headers=self._headers)
 
 
-class TestStuckAtCreated(FrappeTestCase):
+class TestStuckAtCreated(IntegrationTestCase):
 	def test_created_has_a_shorter_deadline_than_the_overall_timeout(self):
 		# A job awaiting its payload should fail fast, not burn the full 180 min.
 		self.assertLess(filing.MAX_CREATED_MINUTES, filing.MAX_JOB_AGE_MINUTES)
 		self.assertIn("created", filing.PENDING_STATUSES)
 
 
-class TestSkipValidation(FrappeTestCase):
+class TestSkipValidation(IntegrationTestCase):
 	def test_skipped_status_unblocks_txt_generation(self):
 		self.assertIn(filing.SKIPPED_STATUS, filing.TXT_READY_STATUSES)
 		self.assertIn("Validated", filing.TXT_READY_STATUSES)
@@ -1035,7 +1035,7 @@ def validate_workbook(book, schema):
 	return errors
 
 
-class TestAddressAndContactMapping(FrappeTestCase):
+class TestAddressAndContactMapping(IntegrationTestCase):
 	"""Selecting an Address/Contact must cover every payer field it can."""
 
 	@staticmethod
@@ -1120,7 +1120,7 @@ class TestAddressAndContactMapping(FrappeTestCase):
 					)
 
 
-class TestChallanMonthMapping(FrappeTestCase):
+class TestChallanMonthMapping(IntegrationTestCase):
 	def test_month_derived_from_challan_date(self):
 		from india_payroll.india_payroll.doctype.tds_challan.tds_challan import (
 			deduction_month_from_date,
@@ -1174,7 +1174,7 @@ class TestChallanMonthMapping(FrappeTestCase):
 		self.assertIsNone(sole)
 
 
-class TestSheetJsonWorkbook(FrappeTestCase):
+class TestSheetJsonWorkbook(IntegrationTestCase):
 	"""The uploaded payload must satisfy Sandbox's published workbook schemas.
 
 	A malformed workbook is what produced "TAN mismatch" from the TXT job, so the
@@ -1561,7 +1561,7 @@ class TestSheetJsonWorkbook(FrappeTestCase):
 		)
 
 
-class TestValidationIssues(FrappeTestCase):
+class TestValidationIssues(IntegrationTestCase):
 	def test_report_json_list_becomes_issue_rows(self):
 		content = b'[{"message": "PAN mismatch for row 3"}]'
 		issues = json.loads(filing._issues_json(content, "report.json"))
@@ -1584,7 +1584,7 @@ class TestValidationIssues(FrappeTestCase):
 		self.assertTrue(issues[0]["message"])
 
 
-class TestFvuZipHandling(FrappeTestCase):
+class TestFvuZipHandling(IntegrationTestCase):
 	def test_fvu_member_extracted_from_zip(self):
 		content = _mock_file_bytes("mock://result/fvu.zip")
 		self.assertEqual(filing._extract_from_zip(content, ".fvu"), b"MOCK-FVU-FILE\n")
@@ -1597,7 +1597,7 @@ class TestFvuZipHandling(FrappeTestCase):
 		self.assertIsNone(filing._extract_from_zip(b"not-a-zip", ".fvu"))
 
 
-class TestCredentialResolution(FrappeTestCase):
+class TestCredentialResolution(IntegrationTestCase):
 	"""Sandbox credentials resolve from Payroll Settings or from site config.
 
 	A site provisioned by Frappe Cloud gets the pair through site config; any
@@ -1728,7 +1728,7 @@ class TestCredentialResolution(FrappeTestCase):
 		self.assertEqual(bootinfo["ip_tds_sandbox_mode_from_conf"], 1)
 
 
-class TestCorrectionFVU(FrappeTestCase):
+class TestCorrectionFVU(IntegrationTestCase):
 	def _return(self, **kwargs):
 		return frappe._dict(
 			filing_status="TXT Generated",
@@ -1767,7 +1767,7 @@ class TestCorrectionFVU(FrappeTestCase):
 		self.assertNotIn("conso_file_upload_url", payloads)
 
 
-class TestEFileReceipt(FrappeTestCase):
+class TestEFileReceipt(IntegrationTestCase):
 	def test_receipt_number_is_read_from_the_token_row(self):
 		pdf = _mock_file_bytes("mock://result/receipt.pdf")
 		self.assertEqual(filing.receipt_number_from_pdf(pdf, MOCK_TOKEN_NUMBER), MOCK_RECEIPT_NUMBER)
@@ -1806,7 +1806,7 @@ class TestEFileReceipt(FrappeTestCase):
 		log_error.assert_called_once()
 
 
-class TestTracesPasswordAccess(FrappeTestCase):
+class TestTracesPasswordAccess(IntegrationTestCase):
 	def test_password_change_checks_access_to_the_named_company(self):
 		from india_payroll.india_payroll.tds import challans
 
