@@ -16,15 +16,15 @@ EMPLOYER_ESI_RATE = 0.0325
 ESI_WAGE_CEILING = 21_000
 ESI_WAGE_CEILING_DISABILITY = 25_000
 
-# ESI wage covers the same heads as PF wage: Basic, DA and Retaining Allowance.
+# ESI wage covers the same heads as PF wage: Basic, DA, Retaining Allowance and Special Allowance.
 ESI_WAGE_COMPONENT_PATTERNS = PF_WAGE_COMPONENT_PATTERNS
 
 _ESI_WAGE_COMPONENT_RE = re.compile("|".join(ESI_WAGE_COMPONENT_PATTERNS))
 
 
 def is_esi_wage_component(salary_component: str | None) -> bool:
-	"""True when a Salary Component name reads as Basic, Dearness Allowance or
-	Retaining Allowance.
+	"""True when a Salary Component name reads as Basic, Dearness Allowance,
+	Retaining Allowance or Special Allowance.
 
 	Heuristic by design, like ``epf.is_pf_wage_component``: a component named
 	something unrecognisable will not be counted. ``apply_esi`` warns on the
@@ -64,7 +64,7 @@ def get_esi_split(gross, *, is_person_with_disability=False, ceiling_gross=None)
 def apply_esi(doc, method=None) -> None:
 	"""Deduct the employee's 0.75% ESI share.
 
-	ESI wage is the Basic, Dearness Allowance and Retaining Allowance earnings
+	ESI wage is the Basic, Dearness Allowance, Retaining Allowance and Special Allowance earnings
 	on the slip (see ``esi_wage``). Coverage is judged on the full-cycle wage so
 	LOP cannot pull a high earner into ESI, while the contribution follows the
 	wage actually paid. The employer's 3.25% is written by
@@ -93,8 +93,8 @@ def apply_esi(doc, method=None) -> None:
 		if not _has_esi_wage_component(doc.earnings):
 			frappe.msgprint(
 				frappe._(
-					"No Basic, Dearness Allowance or Retaining Allowance earning was found on "
-					"this Salary Slip, so no ESI has been deducted. ESI applies only to these "
+					"No Basic, Dearness Allowance, Retaining Allowance or Special Allowance earning was "
+					"found on this Salary Slip, so no ESI has been deducted. ESI applies only to these "
 					"components; rename the component accordingly if it is ESI-eligible."
 				),
 				indicator="orange",
@@ -124,7 +124,7 @@ def _employee_component_exists() -> bool:
 
 
 def esi_wage(earnings, field="amount") -> float:
-	"""ESI is levied on Basic, Dearness Allowance and Retaining Allowance earnings.
+	"""ESI is levied on Basic, Dearness Allowance, Retaining Allowance and Special Allowance earnings.
 
 	``amount`` is the wage paid, ``default_amount`` the full cycle with no LOP.
 	"""
@@ -137,7 +137,7 @@ def _is_payable(row) -> bool:
 
 def _is_esi_wage_row(row) -> bool:
 	# Additional Salary earnings (bonuses/arrears) never count, even when the
-	# component reads as Basic/DA/RA.
+	# component reads as Basic/DA/RA/Special Allowance.
 	return not row.get("additional_salary") and is_esi_wage_component(row.get("salary_component"))
 
 
