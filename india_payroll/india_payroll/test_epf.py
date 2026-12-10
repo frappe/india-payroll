@@ -103,6 +103,7 @@ class TestEPF(HRMSTestSuite):
 	"""
 
 	def setUp(self):
+		frappe.db.set_single_value("Payroll Settings", "email_salary_slip_to_employee", 0)
 		create_epf_components()
 		self._ensure_epf_test_component()
 		self._cleanup()
