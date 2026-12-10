@@ -484,6 +484,8 @@ class TestESI(HRMSTestSuite):
 			"Retaining Allowance (RA)",
 			"RA",
 			"R.A.",
+			"Special Allowance",
+			"Spl. Allowance",
 			"ESI Test Basic",
 		):
 			self.assertTrue(is_esi_wage_component(name), f"{name!r} should be ESI wage")
@@ -492,7 +494,7 @@ class TestESI(HRMSTestSuite):
 			"House Rent Allowance",
 			"HRA",
 			"Conveyance Allowance",
-			"Special Allowance",
+			"Special Bonus",
 			"Overtime",
 			"Retention Bonus",
 			"Arrear",
@@ -502,18 +504,19 @@ class TestESI(HRMSTestSuite):
 		):
 			self.assertFalse(is_esi_wage_component(name), f"{name!r} should not be ESI wage")
 
-	def test_esi_wage_counts_only_basic_da_ra(self):
+	def test_esi_wage_counts_only_basic_da_ra_and_special_allowance(self):
 		earnings = [
 			frappe._dict(salary_component="Basic", amount=10_000, default_amount=12_000),
 			frappe._dict(salary_component="Dearness Allowance", amount=2_000, default_amount=2_400),
 			frappe._dict(salary_component="Retaining Allowance", amount=1_000, default_amount=1_200),
+			frappe._dict(salary_component="Special Allowance", amount=3_000, default_amount=3_600),
 			frappe._dict(salary_component="House Rent Allowance", amount=6_000, default_amount=6_000),
 			frappe._dict(salary_component="Basic", amount=5_000, additional_salary="HR-ADS-0001"),
 			frappe._dict(salary_component="Basic", amount=900, statistical_component=1),
 		]
 
-		self.assertEqual(esi_wage(earnings, "amount"), 13_000)
-		self.assertEqual(esi_wage(earnings, "default_amount"), 15_600)
+		self.assertEqual(esi_wage(earnings, "amount"), 16_000)
+		self.assertEqual(esi_wage(earnings, "default_amount"), 19_200)
 
 	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
 	def test_esi_levied_on_wage_components_not_gross(self):
