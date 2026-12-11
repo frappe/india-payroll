@@ -8,7 +8,7 @@ import frappe
 from frappe.utils import add_days, add_years, date_diff, flt, getdate
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
-from india_payroll.india_payroll.utils import get_slip_ssa_values
+from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 # Employee deductions (reduce net pay).  Employer EPF/EPS/EDLI/Admin are
 # components of type "Employer Contribution", computed by
@@ -372,16 +372,10 @@ def _apply_epf_components(doc, *, employee_epf: float, vpf: float) -> None:
 	doc.deductions = [d for d in doc.deductions if d.salary_component not in EPF_EMPLOYEE_COMPONENTS]
 
 	if employee_epf > 0:
-		doc.append(
-			"deductions",
-			{"salary_component": EPF_EMPLOYEE_COMPONENT, "amount": employee_epf},
-		)
+		append_component_row(doc, "deductions", EPF_EMPLOYEE_COMPONENT, employee_epf)
 
 	if vpf > 0:
-		doc.append(
-			"deductions",
-			{"salary_component": VPF_COMPONENT, "amount": vpf},
-		)
+		append_component_row(doc, "deductions", VPF_COMPONENT, vpf)
 
 
 def _remove_epf_components(doc) -> None:

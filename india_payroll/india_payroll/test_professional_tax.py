@@ -4,9 +4,11 @@
 import frappe
 from erpnext.setup.doctype.employee.test_employee import make_employee
 from frappe.utils import getdate
+from hrms.payroll.doctype.salary_slip.test_salary_slip import create_payroll_period
 from hrms.payroll.doctype.salary_structure.salary_structure import make_salary_slip
 from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 	create_salary_structure_assignment,
+	make_deduction_salary_component,
 	make_salary_structure,
 )
 from hrms.tests.utils import HRMSTestSuite
@@ -92,6 +94,44 @@ class TestProfessionalTax(HRMSTestSuite):
 
 		self.assertGreaterEqual(salary_slip.gross_pay, 12000)
 		self.assertFalse([d for d in salary_slip.deductions if d.salary_component == "Professional Tax"])
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_professional_tax": 1})
+	def test_professional_tax_reduces_taxable_income_in_old_regime(self):
+		payroll_period = create_payroll_period()
+		employee = make_employee("test_pt_old_regime@indiapayroll.com", company="_Test Company")
+		# Professional Tax comes only from India Payroll, not from the structure
+		deductions = [
+			row
+			for row in make_deduction_salary_component(
+				setup=True, test_tax=True, company_list=["_Test Company"]
+			)
+			if row["salary_component"] != "Professional Tax"
+		]
+		salary_structure = make_salary_structure(
+			"Test PT Salary Structure Old Regime",
+			"Monthly",
+			test_tax=True,
+			deductions=deductions,
+			employee=employee,
+			payroll_period=payroll_period,
+			company="_Test Company",
+		)
+		ssa = frappe.db.get_value("Salary Structure Assignment", {"employee": employee, "docstatus": 1})
+		frappe.db.set_value(
+			"Salary Structure Assignment",
+			ssa,
+			{"employment_state": "Maharashtra", "income_tax_slab": "Old Tax Regime: 2019"},
+		)
+
+		salary_slip = make_salary_slip(
+			salary_structure.name, employee=employee, posting_date=payroll_period.start_date
+		)
+		salary_slip.insert()
+
+		pt_row = next(d for d in salary_slip.deductions if d.salary_component == "Professional Tax")
+		self.assertEqual(pt_row.abbr, "PT")
+		self.assertEqual(pt_row.exempted_from_income_tax, 1)
+		self.assertGreaterEqual(salary_slip.deductions_before_tax_calculation, pt_row.amount)
 
 	def test_monthly_state_slabs(self):
 		cases = (

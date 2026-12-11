@@ -5,7 +5,7 @@ from frappe.utils import flt
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
 from india_payroll.india_payroll.epf import PF_WAGE_COMPONENT_PATTERNS
-from india_payroll.india_payroll.utils import get_slip_ssa_values
+from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 ESI_EMPLOYEE_COMPONENT = "Employee State Insurance"
 ESI_EMPLOYER_COMPONENT = "Employer State Insurance"
@@ -155,7 +155,7 @@ def _update_esi_in_salary_slip(doc, split) -> None:
 	_remove_esi_components(doc)
 
 	if split.employee > 0:
-		doc.append("deductions", {"salary_component": ESI_EMPLOYEE_COMPONENT, "amount": split.employee})
+		append_component_row(doc, "deductions", ESI_EMPLOYEE_COMPONENT, split.employee)
 
 
 def get_employer_contributions(earnings, config, *, paid_field="amount", company=None) -> dict:

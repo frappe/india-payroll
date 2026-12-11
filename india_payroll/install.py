@@ -656,6 +656,8 @@ def create_professional_tax_component():
 	doc.salary_component = "Professional Tax"
 	doc.salary_component_abbr = "PT"
 	doc.type = "Deduction"
+	# deductible from salary income under Section 16(iii) in the old regime
+	doc.exempted_from_income_tax = 1
 	doc.description = (
 		"State-level professional tax levied on salaried employees "
 		"under Article 276 of the Indian Constitution (max ₹2,500/year)."
