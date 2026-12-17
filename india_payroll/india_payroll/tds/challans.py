@@ -1,19 +1,21 @@
 """TDS challan lookups on TRACES, through Sandbox.
 
-Sandbox logs in to TRACES as the deductor, so it needs the TAN's TRACES password.
-It keeps the password per TAN once it has been added; we send it on and never
-store it ourselves.
+Sandbox logs in to TRACES as the deductor with the TAN's TRACES password and hands
+back a short-lived deductor session. The challan calls carry that session's token,
+which identifies the TAN. We keep the tokens in the site cache until they expire and
+never store the password.
 
-    POST   /tds/traces/deductors/credential                 -> add the TRACES password
-    DELETE /tds/traces/deductors/credential                 -> remove it
-    POST   /tds/compliance/traces/deductors/challans        -> one challan by BSR, serial, date
-    POST   /tds/compliance/traces/deductors/challans/search -> challans by deposit date range
+    POST /tds/traces/deductors/authenticate                -> deductor session for a TAN
+    POST /tds/traces/deductors/refresh                     -> renew the session
+    POST /tds/compliance/traces/deductors/challan          -> one challan by BSR, serial, date
+    POST /tds/compliance/traces/deductors/challans/search  -> challans by deposit date range
 
 A challan the bank has not reported to the department is missing here as well,
 which is what leaves a CSI empty and fails the FVU. Checking before filing
 catches that while there is still time to take it up with the bank.
 """
 
+import time
 from datetime import datetime
 
 import frappe
@@ -24,15 +26,16 @@ from india_payroll.india_payroll.tds.csi import IST, _epoch_ms, get_csi_date_ran
 from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
 from india_payroll.india_payroll.tds.validators import validate_tan
 
-TRACES_CREDENTIAL_ENDPOINT = "tds/traces/deductors/credential"
-CHALLAN_ENDPOINT = "tds/compliance/traces/deductors/challans"
+TRACES_AUTH_ENDPOINT = "tds/traces/deductors/authenticate"
+TRACES_REFRESH_ENDPOINT = "tds/traces/deductors/refresh"
+CHALLAN_ENDPOINT = "tds/compliance/traces/deductors/challan"
 CHALLAN_SEARCH_ENDPOINT = "tds/compliance/traces/deductors/challans/search"
-TRACES_CREDENTIAL_ENTITY = "in.co.sandbox.tds.traces.deductor.credential.request"
-TRACES_CREDENTIAL_DELETE_ENTITY = "in.co.sandbox.tds.traces.deductor.credential.delete.request"
+TRACES_AUTH_ENTITY = "in.co.sandbox.tds.compliance.traces.authentication.request"
 CHALLAN_ENTITY = "in.co.sandbox.tds.compliance.challan.request"
 CHALLAN_SEARCH_ENTITY = "in.co.sandbox.tds.compliance.challan.search"
 SEARCH_PAGE_SIZE = 50
 NOT_FOUND = "Not Found"
+EXPIRY_MARGIN_MS = 60_000
 
 MINOR_HEADS = {
 	"200": "TDS Payable by Taxpayer (200)",
@@ -41,36 +44,43 @@ MINOR_HEADS = {
 
 
 class TracesCredentialsRequired(frappe.ValidationError):
-	"""Sandbox has no working TRACES password for the TAN."""
+	"""There is no usable TRACES session for the TAN, so the password is needed."""
 
 
-def save_traces_credentials(client, tan: str, password: str) -> None:
-	"""Replace whatever password Sandbox holds for the TAN, since adding over one fails with 409."""
+def start_traces_session(client, tan: str, password: str) -> None:
+	"""Log in to TRACES as the deductor and keep the session's tokens."""
 	tan = validate_tan(tan, "TAN")
 	if not password:
 		frappe.throw(_("Enter the TRACES password for TAN {0}.").format(tan))
 
-	client.request(
-		"DELETE",
-		TRACES_CREDENTIAL_ENDPOINT,
-		json_body={"@entity": TRACES_CREDENTIAL_DELETE_ENTITY, "tan": tan},
-	)
-	client.request(
-		"POST",
-		TRACES_CREDENTIAL_ENDPOINT,
-		json_body={"@entity": TRACES_CREDENTIAL_ENTITY, "tan": tan, "password": password},
-	)
+	try:
+		response = client.request(
+			"POST",
+			TRACES_AUTH_ENDPOINT,
+			json_body={"@entity": TRACES_AUTH_ENTITY, "tan": tan, "password": password},
+		)
+	except SandboxAPIError as e:
+		if "invalid credentials" in str(e).lower():
+			raise TracesCredentialsRequired(
+				_("TRACES rejected the password for TAN {0}. Enter the current one.").format(tan)
+			) from e
+		raise
+	_save_session(tan, _data(response))
+
+
+def end_traces_session(tan: str) -> None:
+	frappe.cache.delete_value(_session_key(tan))
 
 
 def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, paid_date, **log) -> dict | None:
 	"""The challan as TRACES has it, or None when TRACES has no such challan."""
 	try:
-		response = client.request(
-			"POST",
+		response = _traces_request(
+			client,
+			tan,
 			CHALLAN_ENDPOINT,
-			json_body={
+			{
 				"@entity": CHALLAN_ENTITY,
-				"tan": tan,
 				"bsr_code": normalize_bsr(bsr_code),
 				"challan_serial": normalize_serial(challan_serial),
 				"paid_date_epoch": _epoch_ms(paid_date),
@@ -80,7 +90,6 @@ def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, paid_dat
 	except SandboxAPIError as e:
 		if "challan not found" in str(e).lower():
 			return None
-		_raise_for_credentials(e, tan)
 		raise
 	return _data(response)
 
@@ -90,24 +99,19 @@ def search_challans(client, tan: str, from_date, to_date, **log) -> list[dict]:
 	challans = []
 	page = 0
 	while True:
-		try:
-			response = client.request(
-				"POST",
-				CHALLAN_SEARCH_ENDPOINT,
-				json_body={
-					"@entity": CHALLAN_SEARCH_ENTITY,
-					"tan": tan,
-					"from_date_epoch": _epoch_ms(from_date),
-					"to_date_epoch": _epoch_ms(to_date),
-					"page_number": page,
-					"page_size": SEARCH_PAGE_SIZE,
-				},
-				**log,
-			)
-		except SandboxAPIError as e:
-			_raise_for_credentials(e, tan)
-			raise
-
+		response = _traces_request(
+			client,
+			tan,
+			CHALLAN_SEARCH_ENDPOINT,
+			{
+				"@entity": CHALLAN_SEARCH_ENTITY,
+				"from_date_epoch": _epoch_ms(from_date),
+				"to_date_epoch": _epoch_ms(to_date),
+				"page_number": page,
+				"page_size": SEARCH_PAGE_SIZE,
+			},
+			**log,
+		)
 		data = _data(response)
 		challans.extend(data.get("data") or [])
 		page += 1
@@ -135,16 +139,81 @@ def recorded_challan_keys(company: str) -> set:
 	}
 
 
-def _raise_for_credentials(error: SandboxAPIError, tan: str) -> None:
+def _traces_request(client, tan: str, endpoint: str, body: dict, **log) -> dict:
+	tan = validate_tan(tan, "TAN")
+	session = _active_session(client, tan)
+	try:
+		response = client.request(
+			"POST", endpoint, json_body=body, authorization=session["access_token"], **log
+		)
+	except SandboxAPIError as e:
+		if not _is_session_rejection(e):
+			raise
+		end_traces_session(tan)
+		if not session.get("used"):
+			raise
+		raise TracesCredentialsRequired(
+			_("The TRACES session for TAN {0} has ended. Enter the TRACES password to continue.").format(tan)
+		) from e
+
+	if not session.get("used"):
+		session["used"] = True
+		_cache_session(tan, session)
+	return response
+
+
+def _active_session(client, tan: str) -> dict:
+	"""The TAN's session, renewed when its access token has run out, or asks for the password."""
+	session = frappe.cache.get_value(_session_key(tan))
+	now = _now_ms()
+	if session and session["access_token_expiry"] > now + EXPIRY_MARGIN_MS:
+		return session
+
+	if session and session["refresh_token_expiry"] > now + EXPIRY_MARGIN_MS:
+		try:
+			response = client.request("POST", TRACES_REFRESH_ENDPOINT, authorization=session["refresh_token"])
+		except SandboxAPIError as e:
+			if not _is_session_rejection(e):
+				raise
+		else:
+			return _save_session(tan, _data(response), used=session.get("used"))
+
+	end_traces_session(tan)
+	raise TracesCredentialsRequired(_("Enter the TRACES password for TAN {0} to check challans.").format(tan))
+
+
+def _save_session(tan: str, data: dict, used: bool = False) -> dict:
+	if not data.get("access_token") or not data.get("refresh_token"):
+		frappe.throw(_("Sandbox did not return a TRACES session for TAN {0}.").format(tan))
+
+	session = {
+		"access_token": data["access_token"],
+		"refresh_token": data["refresh_token"],
+		"access_token_expiry": int(data.get("access_token_expiry") or 0),
+		"refresh_token_expiry": int(data.get("refresh_token_expiry") or 0),
+		"used": bool(used),
+	}
+	_cache_session(tan, session)
+	return session
+
+
+def _cache_session(tan: str, session: dict) -> None:
+	ttl = (max(session["access_token_expiry"], session["refresh_token_expiry"]) - _now_ms()) // 1000
+	if ttl > 0:
+		frappe.cache.set_value(_session_key(tan), session, expires_in_sec=ttl)
+
+
+def _session_key(tan: str) -> str:
+	return f"india_payroll:traces_session:{tan}"
+
+
+def _is_session_rejection(error: SandboxAPIError) -> bool:
 	message = str(error).lower()
-	if "credentials not found" in message:
-		raise TracesCredentialsRequired(
-			_("Add the TRACES password for TAN {0} to check challans.").format(tan)
-		)
-	if "invalid credentials" in message:
-		raise TracesCredentialsRequired(
-			_("TRACES rejected the saved password for TAN {0}. Enter the current one.").format(tan)
-		)
+	return "(401)" in message or "(403)" in message
+
+
+def _now_ms() -> int:
+	return int(time.time() * 1000)
 
 
 def _data(response) -> dict:
@@ -247,4 +316,4 @@ def set_traces_password(company: str, password: str) -> None:
 		frappe.throw(
 			_("Company {0} has no TAN. Set it in the company's TDS Deductor Details.").format(company)
 		)
-	save_traces_credentials(SandboxTDSClient(), tan, password)
+	start_traces_session(SandboxTDSClient(), tan, password)
