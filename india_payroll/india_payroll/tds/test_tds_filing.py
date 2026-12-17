@@ -300,36 +300,168 @@ TRACES_CHALLAN = {
 }
 
 
+TAN = "MUMW03366G"
+SESSION = {
+	"access_token": "deductor-access",
+	"refresh_token": "deductor-refresh",
+	"access_token_expiry": 4102444800000,
+	"refresh_token_expiry": 4102444800000,
+}
+
+
 class _TracesClient:
 	def __init__(self, responses=None, error=None):
 		self.calls = []
 		self.responses = list(responses or [])
 		self.error = error
 
-	def request(self, method, endpoint, json_body=None, **kw):
+	def request(self, method, endpoint, json_body=None, authorization=None, **kw):
 		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
 
-		self.calls.append((method, endpoint, json_body))
-		if self.error:
-			raise SandboxAPIError(self.error)
+		self.calls.append((method, endpoint, json_body, authorization))
+		error = self.error(endpoint) if callable(self.error) else self.error
+		if error:
+			raise SandboxAPIError(error)
 		return self.responses.pop(0) if self.responses else {"code": 200}
 
 
+<<<<<<< HEAD
 class TestTracesChallans(FrappeTestCase):
+=======
+class TestTracesChallans(IntegrationTestCase):
+	def setUp(self):
+		from india_payroll.india_payroll.tds import challans
+
+		challans.end_traces_session(TAN)
+		self.addCleanup(challans.end_traces_session, TAN)
+
+	def _start_session(self, **overrides):
+		from india_payroll.india_payroll.tds import challans
+
+		challans.start_traces_session(
+			_TracesClient([{"code": 200, "data": dict(SESSION, **overrides)}]), TAN, "secret"
+		)
+
+>>>>>>> d0e4be6 (fix(tds): authenticate TRACES challan checks with a deductor session)
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import challans
 
-		self.assertEqual(challans.TRACES_CREDENTIAL_ENDPOINT, "tds/traces/deductors/credential")
-		self.assertEqual(challans.CHALLAN_ENDPOINT, "tds/compliance/traces/deductors/challans")
+		self.assertEqual(challans.TRACES_AUTH_ENDPOINT, "tds/traces/deductors/authenticate")
+		self.assertEqual(challans.TRACES_REFRESH_ENDPOINT, "tds/traces/deductors/refresh")
+		self.assertEqual(challans.CHALLAN_ENDPOINT, "tds/compliance/traces/deductors/challan")
 		self.assertEqual(challans.CHALLAN_SEARCH_ENDPOINT, "tds/compliance/traces/deductors/challans/search")
+
+	def test_login_sends_tan_and_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient([{"code": 200, "data": SESSION}])
+		challans.start_traces_session(client, "mumw03366g", "secret")
+		method, endpoint, body, authorization = client.calls[0]
+		self.assertEqual((method, endpoint), ("POST", challans.TRACES_AUTH_ENDPOINT))
+		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.traces.authentication.request")
+		self.assertEqual((body["tan"], body["password"]), (TAN, "secret"))
+		self.assertIsNone(authorization)
+
+	def test_rejected_password_asks_again(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient(error="Sandbox API error (401): Invalid credentials")
+		self.assertRaises(
+			challans.TracesCredentialsRequired, challans.start_traces_session, client, TAN, "wrong"
+		)
+
+	def test_challan_calls_carry_the_deductor_token_not_the_tan(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session()
+		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0}}])
+		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		_method, _endpoint, body, authorization = client.calls[0]
+		self.assertEqual(authorization, "deductor-access")
+		self.assertNotIn("tan", body)
+
+	def test_no_session_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient()
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertEqual(client.calls, [])
+
+	def test_expired_access_token_is_refreshed(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session(access_token_expiry=0)
+		renewed = dict(SESSION, access_token="renewed-access", refresh_token="renewed-refresh")
+		client = _TracesClient(
+			[{"code": 200, "data": renewed}, {"code": 200, "data": {"data": [], "totalPages": 0}}]
+		)
+		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		self.assertEqual(
+			[(c[1], c[3]) for c in client.calls],
+			[
+				(challans.TRACES_REFRESH_ENDPOINT, "deductor-refresh"),
+				(challans.CHALLAN_SEARCH_ENDPOINT, "renewed-access"),
+			],
+		)
+
+	def test_rejected_refresh_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session(access_token_expiry=0)
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertEqual([c[1] for c in client.calls], [challans.TRACES_REFRESH_ENDPOINT])
+
+	def test_session_ended_by_traces_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session()
+		empty = {"code": 200, "data": {"data": [], "totalPages": 0}}
+		challans.search_challans(_TracesClient([empty]), TAN, "2026-07-01", "2026-10-31")
+
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertIsNone(frappe.cache.get_value(challans._session_key(TAN)))
+
+	def test_fresh_session_rejected_shows_the_error(self):
+		from india_payroll.india_payroll.tds import challans
+		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
+
+		self._start_session()
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		with self.assertRaises(SandboxAPIError) as raised:
+			challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
 
 	def test_fetch_sends_particulars_as_padded_strings(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient([{"code": 200, "data": TRACES_CHALLAN}])
-		result = challans.fetch_challan(client, "MUMW03366G", "510016", "5445", "2026-10-07")
+		result = challans.fetch_challan(client, TAN, "510016", "5445", "2026-10-07")
 		self.assertEqual(result["challan_identification_number"], "26100700476950HDFC")
-		method, endpoint, body = client.calls[0]
+		method, endpoint, body, _authorization = client.calls[0]
 		self.assertEqual((method, endpoint), ("POST", challans.CHALLAN_ENDPOINT))
 		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.challan.request")
 		self.assertEqual(body["bsr_code"], "0510016")
@@ -339,38 +471,24 @@ class TestTracesChallans(FrappeTestCase):
 	def test_challan_not_found_is_none(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient(error="Sandbox API error (521): Challan not found")
-		self.assertIsNone(challans.fetch_challan(client, "MUMW03366G", "0510016", "05445", "2026-10-07"))
-
-	def test_missing_or_rejected_password_asks_for_it(self):
-		from india_payroll.india_payroll.tds import challans
-
-		for error in (
-			"Sandbox API error (521): Credentials not found",
-			"Sandbox API error (401): Invalid credentials",
-		):
-			client = _TracesClient(error=error)
-			self.assertRaises(
-				challans.TracesCredentialsRequired,
-				challans.search_challans,
-				client,
-				"MUMW03366G",
-				"2026-07-01",
-				"2026-10-31",
-			)
+		self.assertIsNone(challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07"))
 
 	def test_other_errors_are_not_swallowed(self):
 		from india_payroll.india_payroll.tds import challans
 		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
 
+		self._start_session()
 		client = _TracesClient(error="Sandbox API error (500): Failed to log in to TRACES")
 		with self.assertRaises(SandboxAPIError) as raised:
-			challans.fetch_challan(client, "MUMW03366G", "0510016", "05445", "2026-10-07")
+			challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07")
 		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
 
 	def test_search_reads_every_page(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		second = dict(TRACES_CHALLAN, challan_serial="09470")
 		client = _TracesClient(
 			[
@@ -378,7 +496,7 @@ class TestTracesChallans(FrappeTestCase):
 				{"code": 200, "data": {"data": [second], "totalPages": 2, "totalElements": 2}},
 			]
 		)
-		found = challans.search_challans(client, "MUMW03366G", "2026-07-01", "2026-10-31")
+		found = challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
 		self.assertEqual([c["challan_serial"] for c in found], ["05445", "09470"])
 		self.assertEqual([call[2]["page_number"] for call in client.calls], [0, 1])
 		self.assertEqual(client.calls[0][2]["@entity"], "in.co.sandbox.tds.compliance.challan.search")
@@ -386,18 +504,10 @@ class TestTracesChallans(FrappeTestCase):
 	def test_empty_search_stops_after_one_page(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0, "totalElements": 0}}])
-		self.assertEqual(challans.search_challans(client, "MUMW03366G", "2026-07-01", "2026-10-31"), [])
+		self.assertEqual(challans.search_challans(client, TAN, "2026-07-01", "2026-10-31"), [])
 		self.assertEqual(len(client.calls), 1)
-
-	def test_saving_password_replaces_the_stored_one(self):
-		from india_payroll.india_payroll.tds import challans
-
-		client = _TracesClient()
-		challans.save_traces_credentials(client, "mumw03366g", "secret")
-		self.assertEqual([c[0] for c in client.calls], ["DELETE", "POST"])
-		self.assertEqual(client.calls[1][2]["tan"], "MUMW03366G")
-		self.assertEqual(client.calls[1][2]["password"], "secret")
 
 	def test_paid_date_is_on_the_ist_calendar(self):
 		from india_payroll.india_payroll.tds import challans
@@ -449,6 +559,10 @@ class TestTracesChallans(FrappeTestCase):
 	def test_mock_traces_mirrors_recorded_challans(self):
 		from india_payroll.india_payroll.tds import challans
 
+		session = _mock_response("POST", challans.TRACES_AUTH_ENDPOINT, {"tan": TAN, "password": "secret"})[
+			"data"
+		]
+		token = session["access_token"]
 		recorded = frappe._dict(
 			bsr_code="0510016",
 			challan_serial_no="05445",
@@ -457,12 +571,13 @@ class TestTracesChallans(FrappeTestCase):
 		)
 		search = {
 			"@entity": challans.CHALLAN_SEARCH_ENTITY,
-			"tan": "MUMW03366G",
 			"from_date_epoch": 1782844200000,
 			"to_date_epoch": 1793385000000,
 		}
 		with patch.object(frappe, "get_all", return_value=[recorded]):
-			found = _mock_response("POST", challans.CHALLAN_SEARCH_ENDPOINT, search)["data"]["data"]
+			found = _mock_response("POST", challans.CHALLAN_SEARCH_ENDPOINT, search, None, token)["data"][
+				"data"
+			]
 		self.assertEqual(
 			[challans.traces_key(c) for c in found],
 			[
@@ -476,14 +591,23 @@ class TestTracesChallans(FrappeTestCase):
 			challan = _mock_response(
 				"POST",
 				challans.CHALLAN_ENDPOINT,
-				{
-					"tan": "MUMW03366G",
-					"bsr_code": "0510016",
-					"challan_serial": "05445",
-					"paid_date_epoch": 1791311400000,
-				},
+				{"bsr_code": "0510016", "challan_serial": "05445", "paid_date_epoch": 1791311400000},
+				None,
+				token,
 			)["data"]
 		self.assertEqual(challans.traces_values(challan)["traces_amount"], 500)
+
+		refreshed = _mock_response(
+			"POST", challans.TRACES_REFRESH_ENDPOINT, None, None, session["refresh_token"]
+		)
+		self.assertEqual(refreshed["data"]["access_token"], token)
+		self.assertEqual(_mock_response("POST", challans.CHALLAN_ENDPOINT, {}, None, "stale")["code"], 403)
+
+	def test_deductor_tokens_masked(self):
+		masked = mask_sensitive({"access_token": "a", "refresh_token": "r", "access_token_expiry": 1})
+		self.assertEqual(masked["access_token"], "***masked***")
+		self.assertEqual(masked["refresh_token"], "***masked***")
+		self.assertEqual(masked["access_token_expiry"], 1)
 
 	def test_traces_password_masked(self):
 		masked = mask_sensitive({"tan": "MUMW03366G", "password": "secret"})
@@ -1812,9 +1936,60 @@ class TestTracesPasswordAccess(FrappeTestCase):
 
 		with (
 			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_permission,
-			patch.object(challans, "save_traces_credentials") as save,
+			patch.object(challans, "start_traces_session") as save,
 		):
 			self.assertRaises(frappe.PermissionError, challans.set_traces_password, "Other Co", "secret")
 
 		self.assertEqual(has_permission.call_args.kwargs["doc"].company, "Other Co")
 		save.assert_not_called()
+
+
+class TestLastFailedRequest(IntegrationTestCase):
+	def _log(self, status, error=None, reference_name="RET-LAST-1"):
+		from india_payroll.india_payroll.tds.sandbox_client import INTEGRATION_SERVICE
+
+		log = frappe.get_doc(
+			{
+				"doctype": "Integration Request",
+				"integration_request_service": INTEGRATION_SERVICE,
+				"request_description": "POST https://api.sandbox.co.in/tds/compliance/traces/deductors/challans/search",
+				"status": status,
+				"error": error,
+				"reference_doctype": "TDS Return",
+				"reference_docname": reference_name,
+			}
+		)
+		log.flags.ignore_links = True
+		return log.insert(ignore_permissions=True)
+
+	def test_latest_failure_is_shown(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Completed")
+		log = self._log("Failed", json.dumps({"code": 403, "message": "Insufficient privilege"}))
+		error = get_last_failed_request("TDS Return", "RET-LAST-1")
+		self.assertEqual(error["message"], "Insufficient privilege")
+		self.assertEqual(error["name"], log.name)
+
+	def test_later_success_clears_it(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
+		self._log("Completed")
+		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-1"))
+		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-OTHER"))
+
+	def test_plain_text_and_exception_errors(self):
+		from india_payroll.india_payroll.tds.sandbox_client import _request_error_message
+
+		self.assertEqual(_request_error_message("timed out"), "timed out")
+		self.assertEqual(_request_error_message(json.dumps({"exception": "refused"})), "refused")
+
+	def test_link_hidden_without_access(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
+		with patch.object(frappe, "has_permission", return_value=False):
+			error = get_last_failed_request("TDS Return", "RET-LAST-1")
+		self.assertIsNone(error["name"])
+		self.assertEqual(error["message"], "Insufficient privilege")

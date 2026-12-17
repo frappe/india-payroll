@@ -177,6 +177,7 @@ frappe.ui.form.on("TDS Return", {
 				: "orange"
 		);
 
+		render_sandbox_error(frm);
 		render_validation_issues(frm);
 	},
 });
@@ -418,6 +419,29 @@ function prompt_skip_validation(frm) {
 		},
 		__("Skip Sandbox Validation"),
 		__("Skip Validation")
+	);
+}
+
+function render_sandbox_error(frm) {
+	const error = frm.doc.__onload && frm.doc.__onload.sandbox_error;
+	if (!error) return;
+
+	const link = error.name
+		? ` ${frappe.utils.get_form_link(
+				"Integration Request",
+				error.name,
+				true,
+				__("View request")
+		  )}`
+		: "";
+	frm.dashboard.add_comment(
+		`<b>${__(
+			"Last Sandbox call failed"
+		)}</b> <span class="text-muted">(${frappe.datetime.prettyDate(
+			error.creation
+		)})</span>: ${frappe.utils.escape_html(error.message)}${link}`,
+		"red",
+		true
 	);
 }
 
