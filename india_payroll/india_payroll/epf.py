@@ -322,30 +322,14 @@ def _required_components_exist() -> bool:
 
 def _is_pf_wage_row(e) -> bool:
 	# Additional Salary earnings (bonuses/arrears) never count, even when the
-<<<<<<< HEAD
-	# component reads as Basic/DA/RA.
-	return not e.get("additional_salary") and is_pf_wage_component(e.salary_component)
-=======
 	# component reads as Basic/DA/RA/Special Allowance.
-	return not e.get("additional_salary") and is_pf_wage_component(e.get("salary_component"))
->>>>>>> 7bd5081 (fix(epf): count Special Allowance towards PF and ESI wage)
+	return not e.get("additional_salary") and is_pf_wage_component(e.salary_component)
 
 
 def _has_pf_wage_component(doc) -> bool:
 	return any(_is_pf_wage_row(e) for e in doc.earnings)
 
 
-<<<<<<< HEAD
-=======
-def get_pf_wage(earnings, field="amount") -> float:
-	"""PF wage is the Basic, Dearness Allowance, Retaining Allowance and Special Allowance earnings.
-
-	``amount`` is the wage paid, ``default_amount`` the full cycle with no LOP.
-	"""
-	return sum(flt(e.get(field)) for e in earnings if _is_pf_wage_row(e))
-
-
->>>>>>> 7bd5081 (fix(epf): count Special Allowance towards PF and ESI wage)
 def _compute_pf_wage(doc) -> float:
 	# `amount`, not `default_amount`: for components that depend on payment days
 	# this is the LOP-prorated wage actually paid, which is what the EPF
