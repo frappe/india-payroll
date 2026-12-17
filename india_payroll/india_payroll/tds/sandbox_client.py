@@ -33,7 +33,16 @@ REQUEST_TIMEOUT = 60
 # Header/body keys whose values must never be written to logs. A frozenset so it
 # cannot be mutated in place at runtime (defense-in-depth against accidental edits).
 SENSITIVE_KEYS = frozenset(
-	{"x-api-key", "x-api-secret", "authorization", "access_token", "api_secret", "otp", "password"}
+	{
+		"x-api-key",
+		"x-api-secret",
+		"authorization",
+		"access_token",
+		"refresh_token",
+		"api_secret",
+		"otp",
+		"password",
+	}
 )
 
 
@@ -62,7 +71,11 @@ def _mock_endpoint_kind(endpoint: str) -> str:
 
 
 def _mock_response(
-	method: str, endpoint: str, json_body: dict | None = None, params: dict | None = None
+	method: str,
+	endpoint: str,
+	json_body: dict | None = None,
+	params: dict | None = None,
+	authorization: str | None = None,
 ) -> dict:
 	"""Canned Sandbox responses for offline mock mode (SandboxTDSClient.mock).
 
@@ -77,7 +90,7 @@ def _mock_response(
 	kind = _mock_endpoint_kind(endpoint)
 
 	if "traces/deductors" in ep:
-		return _mock_traces_response(ep, body)
+		return _mock_traces_response(ep, body, authorization)
 
 	if "csi" in ep and kind == "unknown":
 		return {
@@ -113,17 +126,24 @@ def _mock_response(
 	return {"code": 200, "data": data}
 
 
-def _mock_traces_response(endpoint: str, body: dict) -> dict:
+def _mock_traces_response(endpoint: str, body: dict, authorization: str | None) -> dict:
 	"""TRACES has every challan recorded for the TAN, plus one deposited on the last day searched."""
+	if endpoint.endswith("deductors/authenticate"):
+		return _mock_traces_session(body.get("tan"))
+	if endpoint.endswith("deductors/refresh"):
+		return _mock_traces_session(_mock_session_tan(authorization, "REFRESH"))
+
+	tan = _mock_session_tan(authorization, "ACCESS")
+	if not tan:
+		return {"code": 403, "message": "Insufficient privilege"}
+
 	if endpoint.endswith("challans/search"):
 		challans = [
-			_mock_traces_challan(
-				body.get("tan"), c.bsr_code, c.challan_serial_no, c.challan_date, c.deposit_amount
-			)
+			_mock_traces_challan(tan, c.bsr_code, c.challan_serial_no, c.challan_date, c.deposit_amount)
 			for c in frappe.get_all(
 				"TDS Challan",
 				filters={
-					"tan": body.get("tan"),
+					"tan": tan,
 					"docstatus": ("<", 2),
 					"challan_date": (
 						"between",
@@ -137,17 +157,15 @@ def _mock_traces_response(endpoint: str, body: dict) -> dict:
 			)
 		]
 		challans.append(
-			_mock_traces_challan(
-				body.get("tan"), "0000000", "99999", _mock_epoch_date(body.get("to_date_epoch")), 1000
-			)
+			_mock_traces_challan(tan, "0000000", "99999", _mock_epoch_date(body.get("to_date_epoch")), 1000)
 		)
 		return {"code": 200, "data": {"data": challans, "totalPages": 1, "totalElements": len(challans)}}
-	if endpoint.endswith("challans"):
+	if endpoint.endswith("deductors/challan"):
 		paid_date = _mock_epoch_date(body.get("paid_date_epoch"))
 		amount = frappe.db.get_value(
 			"TDS Challan",
 			{
-				"tan": body.get("tan"),
+				"tan": tan,
 				"bsr_code": body.get("bsr_code"),
 				"challan_serial_no": body.get("challan_serial"),
 				"challan_date": paid_date,
@@ -158,10 +176,73 @@ def _mock_traces_response(endpoint: str, body: dict) -> dict:
 		return {
 			"code": 200,
 			"data": _mock_traces_challan(
-				body.get("tan"), body.get("bsr_code"), body.get("challan_serial"), paid_date, amount or 0
+				tan, body.get("bsr_code"), body.get("challan_serial"), paid_date, amount or 0
 			),
 		}
 	return {"code": 200}
+
+
+def get_last_failed_request(reference_doctype: str, reference_name: str) -> dict | None:
+	"""The document's latest Sandbox call, when it failed, for users who cannot open Integration Request."""
+	last = frappe.get_all(
+		"Integration Request",
+		filters={
+			"integration_request_service": INTEGRATION_SERVICE,
+			"reference_doctype": reference_doctype,
+			"reference_docname": reference_name,
+		},
+		fields=["name", "status", "error", "request_description", "creation"],
+		order_by="creation desc",
+		limit=1,
+	)
+	if not last or last[0].status != "Failed":
+		return None
+
+	request = last[0]
+	return {
+		"name": request.name if frappe.has_permission("Integration Request", "read") else None,
+		"request": request.request_description,
+		"creation": request.creation,
+		"message": _request_error_message(request.error),
+	}
+
+
+def _request_error_message(error: str | None) -> str:
+	try:
+		parsed = json.loads(error or "")
+	except ValueError:
+		parsed = error
+	if isinstance(parsed, dict):
+		for key in ("message", "error", "detail", "transaction_message", "exception", "body"):
+			if parsed.get(key):
+				return str(parsed[key])[:500]
+	return str(parsed or _("Sandbox returned an error."))[:500]
+
+
+def _keep_failed_request_log(log: dict) -> None:
+	"""A failed call usually fails the request too, and the rollback would take its log with it."""
+	frappe.get_doc(dict(log)).insert(ignore_permissions=True)
+	frappe.db.commit()  # nosemgrep
+
+
+def _mock_traces_session(tan: str | None) -> dict:
+	if not tan:
+		return {"code": 403, "message": "Insufficient privilege"}
+	now = int(datetime.now().timestamp() * 1000)
+	return {
+		"code": 200,
+		"data": {
+			"access_token": f"MOCK-TRACES-ACCESS-{tan}",
+			"refresh_token": f"MOCK-TRACES-REFRESH-{tan}",
+			"access_token_expiry": now + 15 * 60 * 1000,
+			"refresh_token_expiry": now + 2 * 60 * 60 * 1000,
+		},
+	}
+
+
+def _mock_session_tan(token: str | None, intent: str) -> str | None:
+	prefix = f"MOCK-TRACES-{intent}-"
+	return token[len(prefix) :] if token and token.startswith(prefix) else None
 
 
 def _mock_epoch_date(epoch_ms):
@@ -336,6 +417,7 @@ class SandboxTDSClient:
 		params: dict | None = None,
 		reference_doctype: str | None = None,
 		reference_name: str | None = None,
+		authorization: str | None = None,
 		_retry_on_auth: bool = True,
 	) -> dict:
 		"""Make an authenticated call to a Sandbox endpoint and return JSON.
@@ -343,22 +425,25 @@ class SandboxTDSClient:
 		Re-authenticates once on a 401 before giving up.
 		"""
 		if self.mock:
-			resp = _mock_response(method, endpoint, json_body, params)
+			resp = _mock_response(method, endpoint, json_body, params, authorization)
+			failed = self._is_error_body(resp)
 			self._log_request(
 				url=f"{MOCK_SCHEME}{endpoint.lstrip('/')}",
 				method=method,
 				request_headers=None,
 				request_body=json_body or params,
 				output=resp,
-				error=None,
+				error=resp if failed else None,
 				reference_doctype=reference_doctype,
 				reference_name=reference_name,
 			)
+			if failed:
+				raise SandboxAPIError(self._extract_error_message(resp, resp.get("code")))
 			return resp
 
 		url = f"{self.base_url}/{endpoint.lstrip('/')}"
 		headers = {
-			"authorization": self.get_access_token(),
+			"authorization": authorization or self.get_access_token(),
 			"x-api-key": self.api_key,
 			"x-api-version": self.api_version,
 			"Content-Type": "application/json",
@@ -374,7 +459,7 @@ class SandboxTDSClient:
 				reference_name=reference_name,
 			)
 		except SandboxAPIError:
-			if _retry_on_auth and self._last_status == 401:
+			if _retry_on_auth and not authorization and self._last_status == 401:
 				self.get_access_token(force_refresh=True)
 				return self.request(
 					method,
@@ -597,23 +682,24 @@ class SandboxTDSClient:
 		# error message, or the access_token in the auth response).
 		secrets = self._live_secrets(request_headers)
 		try:
-			frappe.get_doc(
-				{
-					"doctype": "Integration Request",
-					"integration_request_service": INTEGRATION_SERVICE,
-					# Data field, varchar(140): a presigned S3 URL overflows it and would
-					# make the whole row fail to insert, losing the log entry entirely.
-					"request_description": f"{method} {url}"[:140],
-					"status": "Failed" if error else "Completed",
-					"url": url,
-					"request_headers": _pretty(mask_sensitive(request_headers), secrets),
-					"data": _pretty(mask_sensitive(request_body), secrets),
-					"output": _pretty(mask_sensitive(output), secrets),
-					"error": _pretty(mask_sensitive(error), secrets),
-					"reference_doctype": reference_doctype,
-					"reference_docname": reference_name,
-				}
-			).insert(ignore_permissions=True)
+			log = {
+				"doctype": "Integration Request",
+				"integration_request_service": INTEGRATION_SERVICE,
+				# Data field, varchar(140): a presigned S3 URL overflows it and would
+				# make the whole row fail to insert, losing the log entry entirely.
+				"request_description": f"{method} {url}"[:140],
+				"status": "Failed" if error else "Completed",
+				"url": url,
+				"request_headers": _pretty(mask_sensitive(request_headers), secrets),
+				"data": _pretty(mask_sensitive(request_body), secrets),
+				"output": _pretty(mask_sensitive(output), secrets),
+				"error": _pretty(mask_sensitive(error), secrets),
+				"reference_doctype": reference_doctype,
+				"reference_docname": reference_name,
+			}
+			frappe.get_doc(dict(log)).insert(ignore_permissions=True)
+			if error and not frappe.flags.in_test:
+				frappe.db.after_rollback.add(lambda: _keep_failed_request_log(log))
 		except Exception:
 			# Logging must never break the actual API workflow.
 			frappe.log_error(title="Sandbox TDS request log failed")
