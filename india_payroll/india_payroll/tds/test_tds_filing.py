@@ -325,9 +325,6 @@ class _TracesClient:
 		return self.responses.pop(0) if self.responses else {"code": 200}
 
 
-<<<<<<< HEAD
-class TestTracesChallans(FrappeTestCase):
-=======
 class TestTracesChallans(IntegrationTestCase):
 	def setUp(self):
 		from india_payroll.india_payroll.tds import challans
@@ -342,7 +339,6 @@ class TestTracesChallans(IntegrationTestCase):
 			_TracesClient([{"code": 200, "data": dict(SESSION, **overrides)}]), TAN, "secret"
 		)
 
->>>>>>> d0e4be6 (fix(tds): authenticate TRACES challan checks with a deductor session)
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import challans
 
