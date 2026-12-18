@@ -1,7 +1,7 @@
 frappe.provide("india_payroll.tds");
 
-// Sandbox keeps the TRACES password per TAN. When it has none, or TRACES rejects it,
-// ask for it once, hand it to Sandbox, and repeat the call that needed it.
+// TRACES calls need a deductor session. When the TAN has none, or it has ended, ask for
+// the TRACES password, start a session with it, and repeat the call that needed it.
 window.india_payroll.tds.with_traces_credentials = function (company, call) {
 	return call().then((result) => {
 		if (!result || !result.credentials_required) return result;
