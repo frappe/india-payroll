@@ -8,7 +8,7 @@ import frappe
 from frappe.utils import add_days, add_years, date_diff, flt, getdate
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
-from india_payroll.india_payroll.utils import get_slip_ssa_values
+from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 # Employee deductions (reduce net pay).  Employer EPF/EPS/EDLI/Admin are
 # components of type "Employer Contribution", computed by
@@ -41,14 +41,15 @@ PF_WAGE_COMPONENT_PATTERNS = (
 	r"\bda\b",  # DA, Basic + DA
 	r"\bretaining\b",  # Retaining Allowance
 	r"\bra\b",  # RA
+	r"\b(special|spl) allow(ance)?\b",  # Special Allowance, Spl Allowance
 )
 
 _PF_WAGE_COMPONENT_RE = re.compile("|".join(PF_WAGE_COMPONENT_PATTERNS))
 
 
 def is_pf_wage_component(salary_component: str | None) -> bool:
-	"""True when a Salary Component name reads as Basic, Dearness Allowance or
-	Retaining Allowance — the wage heads EPF Act s.6 levies contributions on.
+	"""True when a Salary Component name reads as Basic, Dearness Allowance,
+	Retaining Allowance or Special Allowance, the wage heads EPF contributions are levied on.
 
 	Heuristic by design: there is no per-component PF flag, so a company that
 	names its basic component something unrecognisable (e.g. "Fixed Pay") will
@@ -72,8 +73,9 @@ def apply_epf(doc, method=None) -> None:
 	Employer contributions (EPF / EPS / EDLI / Admin) come from
 	``get_employer_contributions``, not this hook.
 
-	Contributions are computed on PF wage — the Basic, Dearness Allowance and
-	Retaining Allowance earnings on the slip only (see ``_compute_pf_wage``) — never on gross pay.
+	Contributions are computed on PF wage: the Basic, Dearness Allowance, Retaining
+	Allowance and Special Allowance earnings on the slip only (see ``_compute_pf_wage``),
+	never on gross pay.
 
 	Gated by a single `epf_applicable` flag on the Salary Structure Assignment.
 	"""
@@ -111,9 +113,9 @@ def apply_epf(doc, method=None) -> None:
 		if not _has_pf_wage_component(doc):
 			frappe.msgprint(
 				frappe._(
-					"No Basic, Dearness Allowance or Retaining Allowance earning was found on "
-					"this Salary Slip, so no EPF has been deducted. EPF applies only to Basic, "
-					"Dearness Allowance and Retaining Allowance; rename the component "
+					"No Basic, Dearness Allowance, Retaining Allowance or Special Allowance earning was "
+					"found on this Salary Slip, so no EPF has been deducted. EPF applies only to Basic, "
+					"Dearness Allowance, Retaining Allowance and Special Allowance; rename the component "
 					"accordingly if it is PF-eligible."
 				),
 				indicator="orange",
@@ -320,7 +322,7 @@ def _required_components_exist() -> bool:
 
 def _is_pf_wage_row(e) -> bool:
 	# Additional Salary earnings (bonuses/arrears) never count, even when the
-	# component reads as Basic/DA/RA.
+	# component reads as Basic/DA/RA/Special Allowance.
 	return not e.get("additional_salary") and is_pf_wage_component(e.salary_component)
 
 
@@ -372,16 +374,10 @@ def _apply_epf_components(doc, *, employee_epf: float, vpf: float) -> None:
 	doc.deductions = [d for d in doc.deductions if d.salary_component not in EPF_EMPLOYEE_COMPONENTS]
 
 	if employee_epf > 0:
-		doc.append(
-			"deductions",
-			{"salary_component": EPF_EMPLOYEE_COMPONENT, "amount": employee_epf},
-		)
+		append_component_row(doc, "deductions", EPF_EMPLOYEE_COMPONENT, employee_epf)
 
 	if vpf > 0:
-		doc.append(
-			"deductions",
-			{"salary_component": VPF_COMPONENT, "amount": vpf},
-		)
+		append_component_row(doc, "deductions", VPF_COMPONENT, vpf)
 
 
 def _remove_epf_components(doc) -> None:

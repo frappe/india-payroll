@@ -90,6 +90,11 @@ class TDSReturn(Document):
 		validation_issues: DF.Code | None
 	# end: auto-generated types
 
+	def onload(self) -> None:
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self.set_onload("sandbox_error", get_last_failed_request(self.doctype, self.name))
+
 	def validate(self) -> None:
 		self.set_missing_deductor_values()
 		self.pull_address_and_contact()

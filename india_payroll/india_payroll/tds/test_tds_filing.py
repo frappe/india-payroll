@@ -8,7 +8,7 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 from frappe.utils import getdate
 
 from india_payroll.boot import set_bootinfo
@@ -35,7 +35,7 @@ from india_payroll.india_payroll.tds.validators import (
 )
 
 
-class TestTDSValidators(FrappeTestCase):
+class TestTDSValidators(IntegrationTestCase):
 	def test_valid_pan(self):
 		self.assertTrue(is_valid_pan("ABCPK1234E"))
 		self.assertTrue(is_valid_pan("abcpk1234e"))  # case-insensitive
@@ -70,7 +70,7 @@ class TestTDSValidators(FrappeTestCase):
 		self.assertFalse(is_valid_deductee_pan(""))
 
 
-class TestFormCodes(FrappeTestCase):
+class TestFormCodes(IntegrationTestCase):
 	def test_old_act_keeps_legacy_codes(self):
 		# Periods before 1 April 2026 stay on the Income-tax Act 1961 form names.
 		self.assertEqual(form_code("24Q", "2025-26"), "24Q")
@@ -84,7 +84,7 @@ class TestFormCodes(FrappeTestCase):
 		self.assertEqual(form_code("27EQ", "2026-27"), "143")
 
 
-class TestJobStatusBuckets(FrappeTestCase):
+class TestJobStatusBuckets(IntegrationTestCase):
 	def test_documented_statuses_are_classified(self):
 		# Sandbox documents exactly these five job states.
 		for status in ("created", "queued", "in_progress"):
@@ -101,7 +101,7 @@ class TestJobStatusBuckets(FrappeTestCase):
 		self.assertNotIn("something_new", filing.SUCCESS_STATUSES)
 
 
-class TestErrorBodyDetection(FrappeTestCase):
+class TestErrorBodyDetection(IntegrationTestCase):
 	def test_envelope_code_over_200_is_an_error(self):
 		# Sandbox can return HTTP 200 with a 4xx code in the body.
 		self.assertTrue(SandboxTDSClient._is_error_body({"code": 422, "message": "bad"}))
@@ -112,7 +112,7 @@ class TestErrorBodyDetection(FrappeTestCase):
 		self.assertFalse(SandboxTDSClient._is_error_body({"data": {}}))
 
 
-class TestAwsRejectionDetection(FrappeTestCase):
+class TestAwsRejectionDetection(IntegrationTestCase):
 	def test_sigv4_complaint_is_recognised(self):
 		# AWS API Gateway answers an unmatched path by trying to parse the JWT as a
 		# SigV4 signature. It reads as an auth failure but means the path is wrong.
@@ -133,7 +133,7 @@ class TestAwsRejectionDetection(FrappeTestCase):
 		self.assertFalse(SandboxTDSClient._looks_like_aws_rejection(None))
 
 
-class TestCsiEndpoints(FrappeTestCase):
+class TestCsiEndpoints(IntegrationTestCase):
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import csi
 
@@ -300,36 +300,164 @@ TRACES_CHALLAN = {
 }
 
 
+TAN = "MUMW03366G"
+SESSION = {
+	"access_token": "deductor-access",
+	"refresh_token": "deductor-refresh",
+	"access_token_expiry": 4102444800000,
+	"refresh_token_expiry": 4102444800000,
+}
+
+
 class _TracesClient:
 	def __init__(self, responses=None, error=None):
 		self.calls = []
 		self.responses = list(responses or [])
 		self.error = error
 
-	def request(self, method, endpoint, json_body=None, **kw):
+	def request(self, method, endpoint, json_body=None, authorization=None, **kw):
 		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
 
-		self.calls.append((method, endpoint, json_body))
-		if self.error:
-			raise SandboxAPIError(self.error)
+		self.calls.append((method, endpoint, json_body, authorization))
+		error = self.error(endpoint) if callable(self.error) else self.error
+		if error:
+			raise SandboxAPIError(error)
 		return self.responses.pop(0) if self.responses else {"code": 200}
 
 
-class TestTracesChallans(FrappeTestCase):
+class TestTracesChallans(IntegrationTestCase):
+	def setUp(self):
+		from india_payroll.india_payroll.tds import challans
+
+		challans.end_traces_session(TAN)
+		self.addCleanup(challans.end_traces_session, TAN)
+
+	def _start_session(self, **overrides):
+		from india_payroll.india_payroll.tds import challans
+
+		challans.start_traces_session(
+			_TracesClient([{"code": 200, "data": dict(SESSION, **overrides)}]), TAN, "secret"
+		)
+
 	def test_paths_match_the_api_reference(self):
 		from india_payroll.india_payroll.tds import challans
 
-		self.assertEqual(challans.TRACES_CREDENTIAL_ENDPOINT, "tds/traces/deductors/credential")
-		self.assertEqual(challans.CHALLAN_ENDPOINT, "tds/compliance/traces/deductors/challans")
+		self.assertEqual(challans.TRACES_AUTH_ENDPOINT, "tds/traces/deductors/authenticate")
+		self.assertEqual(challans.TRACES_REFRESH_ENDPOINT, "tds/traces/deductors/refresh")
+		self.assertEqual(challans.CHALLAN_ENDPOINT, "tds/compliance/traces/deductors/challan")
 		self.assertEqual(challans.CHALLAN_SEARCH_ENDPOINT, "tds/compliance/traces/deductors/challans/search")
+
+	def test_login_sends_tan_and_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient([{"code": 200, "data": SESSION}])
+		challans.start_traces_session(client, "mumw03366g", "secret")
+		method, endpoint, body, authorization = client.calls[0]
+		self.assertEqual((method, endpoint), ("POST", challans.TRACES_AUTH_ENDPOINT))
+		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.traces.authentication.request")
+		self.assertEqual((body["tan"], body["password"]), (TAN, "secret"))
+		self.assertIsNone(authorization)
+
+	def test_rejected_password_asks_again(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient(error="Sandbox API error (401): Invalid credentials")
+		self.assertRaises(
+			challans.TracesCredentialsRequired, challans.start_traces_session, client, TAN, "wrong"
+		)
+
+	def test_challan_calls_carry_the_deductor_token_not_the_tan(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session()
+		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0}}])
+		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		_method, _endpoint, body, authorization = client.calls[0]
+		self.assertEqual(authorization, "deductor-access")
+		self.assertNotIn("tan", body)
+
+	def test_no_session_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		client = _TracesClient()
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertEqual(client.calls, [])
+
+	def test_expired_access_token_is_refreshed(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session(access_token_expiry=0)
+		renewed = dict(SESSION, access_token="renewed-access", refresh_token="renewed-refresh")
+		client = _TracesClient(
+			[{"code": 200, "data": renewed}, {"code": 200, "data": {"data": [], "totalPages": 0}}]
+		)
+		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		self.assertEqual(
+			[(c[1], c[3]) for c in client.calls],
+			[
+				(challans.TRACES_REFRESH_ENDPOINT, "deductor-refresh"),
+				(challans.CHALLAN_SEARCH_ENDPOINT, "renewed-access"),
+			],
+		)
+
+	def test_rejected_refresh_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session(access_token_expiry=0)
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertEqual([c[1] for c in client.calls], [challans.TRACES_REFRESH_ENDPOINT])
+
+	def test_session_ended_by_traces_asks_for_the_password(self):
+		from india_payroll.india_payroll.tds import challans
+
+		self._start_session()
+		empty = {"code": 200, "data": {"data": [], "totalPages": 0}}
+		challans.search_challans(_TracesClient([empty]), TAN, "2026-07-01", "2026-10-31")
+
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		self.assertRaises(
+			challans.TracesCredentialsRequired,
+			challans.search_challans,
+			client,
+			TAN,
+			"2026-07-01",
+			"2026-10-31",
+		)
+		self.assertIsNone(frappe.cache.get_value(challans._session_key(TAN)))
+
+	def test_fresh_session_rejected_shows_the_error(self):
+		from india_payroll.india_payroll.tds import challans
+		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
+
+		self._start_session()
+		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
+		with self.assertRaises(SandboxAPIError) as raised:
+			challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
 
 	def test_fetch_sends_particulars_as_padded_strings(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient([{"code": 200, "data": TRACES_CHALLAN}])
-		result = challans.fetch_challan(client, "MUMW03366G", "510016", "5445", "2026-10-07")
+		result = challans.fetch_challan(client, TAN, "510016", "5445", "2026-10-07")
 		self.assertEqual(result["challan_identification_number"], "26100700476950HDFC")
-		method, endpoint, body = client.calls[0]
+		method, endpoint, body, _authorization = client.calls[0]
 		self.assertEqual((method, endpoint), ("POST", challans.CHALLAN_ENDPOINT))
 		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.challan.request")
 		self.assertEqual(body["bsr_code"], "0510016")
@@ -339,38 +467,24 @@ class TestTracesChallans(FrappeTestCase):
 	def test_challan_not_found_is_none(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient(error="Sandbox API error (521): Challan not found")
-		self.assertIsNone(challans.fetch_challan(client, "MUMW03366G", "0510016", "05445", "2026-10-07"))
-
-	def test_missing_or_rejected_password_asks_for_it(self):
-		from india_payroll.india_payroll.tds import challans
-
-		for error in (
-			"Sandbox API error (521): Credentials not found",
-			"Sandbox API error (401): Invalid credentials",
-		):
-			client = _TracesClient(error=error)
-			self.assertRaises(
-				challans.TracesCredentialsRequired,
-				challans.search_challans,
-				client,
-				"MUMW03366G",
-				"2026-07-01",
-				"2026-10-31",
-			)
+		self.assertIsNone(challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07"))
 
 	def test_other_errors_are_not_swallowed(self):
 		from india_payroll.india_payroll.tds import challans
 		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
 
+		self._start_session()
 		client = _TracesClient(error="Sandbox API error (500): Failed to log in to TRACES")
 		with self.assertRaises(SandboxAPIError) as raised:
-			challans.fetch_challan(client, "MUMW03366G", "0510016", "05445", "2026-10-07")
+			challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07")
 		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
 
 	def test_search_reads_every_page(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		second = dict(TRACES_CHALLAN, challan_serial="09470")
 		client = _TracesClient(
 			[
@@ -378,7 +492,7 @@ class TestTracesChallans(FrappeTestCase):
 				{"code": 200, "data": {"data": [second], "totalPages": 2, "totalElements": 2}},
 			]
 		)
-		found = challans.search_challans(client, "MUMW03366G", "2026-07-01", "2026-10-31")
+		found = challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
 		self.assertEqual([c["challan_serial"] for c in found], ["05445", "09470"])
 		self.assertEqual([call[2]["page_number"] for call in client.calls], [0, 1])
 		self.assertEqual(client.calls[0][2]["@entity"], "in.co.sandbox.tds.compliance.challan.search")
@@ -386,18 +500,10 @@ class TestTracesChallans(FrappeTestCase):
 	def test_empty_search_stops_after_one_page(self):
 		from india_payroll.india_payroll.tds import challans
 
+		self._start_session()
 		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0, "totalElements": 0}}])
-		self.assertEqual(challans.search_challans(client, "MUMW03366G", "2026-07-01", "2026-10-31"), [])
+		self.assertEqual(challans.search_challans(client, TAN, "2026-07-01", "2026-10-31"), [])
 		self.assertEqual(len(client.calls), 1)
-
-	def test_saving_password_replaces_the_stored_one(self):
-		from india_payroll.india_payroll.tds import challans
-
-		client = _TracesClient()
-		challans.save_traces_credentials(client, "mumw03366g", "secret")
-		self.assertEqual([c[0] for c in client.calls], ["DELETE", "POST"])
-		self.assertEqual(client.calls[1][2]["tan"], "MUMW03366G")
-		self.assertEqual(client.calls[1][2]["password"], "secret")
 
 	def test_paid_date_is_on_the_ist_calendar(self):
 		from india_payroll.india_payroll.tds import challans
@@ -449,6 +555,10 @@ class TestTracesChallans(FrappeTestCase):
 	def test_mock_traces_mirrors_recorded_challans(self):
 		from india_payroll.india_payroll.tds import challans
 
+		session = _mock_response("POST", challans.TRACES_AUTH_ENDPOINT, {"tan": TAN, "password": "secret"})[
+			"data"
+		]
+		token = session["access_token"]
 		recorded = frappe._dict(
 			bsr_code="0510016",
 			challan_serial_no="05445",
@@ -457,12 +567,13 @@ class TestTracesChallans(FrappeTestCase):
 		)
 		search = {
 			"@entity": challans.CHALLAN_SEARCH_ENTITY,
-			"tan": "MUMW03366G",
 			"from_date_epoch": 1782844200000,
 			"to_date_epoch": 1793385000000,
 		}
 		with patch.object(frappe, "get_all", return_value=[recorded]):
-			found = _mock_response("POST", challans.CHALLAN_SEARCH_ENDPOINT, search)["data"]["data"]
+			found = _mock_response("POST", challans.CHALLAN_SEARCH_ENDPOINT, search, None, token)["data"][
+				"data"
+			]
 		self.assertEqual(
 			[challans.traces_key(c) for c in found],
 			[
@@ -476,14 +587,23 @@ class TestTracesChallans(FrappeTestCase):
 			challan = _mock_response(
 				"POST",
 				challans.CHALLAN_ENDPOINT,
-				{
-					"tan": "MUMW03366G",
-					"bsr_code": "0510016",
-					"challan_serial": "05445",
-					"paid_date_epoch": 1791311400000,
-				},
+				{"bsr_code": "0510016", "challan_serial": "05445", "paid_date_epoch": 1791311400000},
+				None,
+				token,
 			)["data"]
 		self.assertEqual(challans.traces_values(challan)["traces_amount"], 500)
+
+		refreshed = _mock_response(
+			"POST", challans.TRACES_REFRESH_ENDPOINT, None, None, session["refresh_token"]
+		)
+		self.assertEqual(refreshed["data"]["access_token"], token)
+		self.assertEqual(_mock_response("POST", challans.CHALLAN_ENDPOINT, {}, None, "stale")["code"], 403)
+
+	def test_deductor_tokens_masked(self):
+		masked = mask_sensitive({"access_token": "a", "refresh_token": "r", "access_token_expiry": 1})
+		self.assertEqual(masked["access_token"], "***masked***")
+		self.assertEqual(masked["refresh_token"], "***masked***")
+		self.assertEqual(masked["access_token_expiry"], 1)
 
 	def test_traces_password_masked(self):
 		masked = mask_sensitive({"tan": "MUMW03366G", "password": "secret"})
@@ -491,7 +611,7 @@ class TestTracesChallans(FrappeTestCase):
 		self.assertEqual(masked["tan"], "MUMW03366G")
 
 
-class TestSecretMasking(FrappeTestCase):
+class TestSecretMasking(IntegrationTestCase):
 	def test_sensitive_values_masked(self):
 		masked = mask_sensitive(
 			{"x-api-key": "k", "x-api-secret": "s", "authorization": "tok", "x-api-version": "1.0.0"}
@@ -526,7 +646,7 @@ class TestSecretMasking(FrappeTestCase):
 			SENSITIVE_KEYS.add("foo")
 
 
-class TestTDSChallanValidation(FrappeTestCase):
+class TestTDSChallanValidation(IntegrationTestCase):
 	def _challan(self, **kw):
 		doc = frappe.new_doc("TDS Challan")
 		doc.update(
@@ -558,7 +678,7 @@ class TestTDSChallanValidation(FrappeTestCase):
 		doc.validate_breakup()  # should not raise
 
 
-class TestQuarterDateRange(FrappeTestCase):
+class TestQuarterDateRange(IntegrationTestCase):
 	def test_quarter_ranges(self):
 		# Indian financial year starting 1 April 2024.
 		cases = {
@@ -585,7 +705,7 @@ class _FakeDoc:
 		self._fields[key] = value
 
 
-class TestTxtRegenerationClears(FrappeTestCase):
+class TestTxtRegenerationClears(IntegrationTestCase):
 	def test_result_txt_clears_stale_downstream_artifacts(self):
 		doc = _FakeDoc(
 			txt_file="/old.txt",
@@ -615,7 +735,7 @@ class _FakeClient:
 		return _mock_file_bytes(url)
 
 
-class TestJobResponseParsing(FrappeTestCase):
+class TestJobResponseParsing(IntegrationTestCase):
 	def test_create_job_returns_presigned_upload_urls(self):
 		# Regression: the upload URL is `json_url`; missing it means the payload is
 		# never uploaded, so the job never leaves "created".
@@ -665,7 +785,7 @@ class TestJobResponseParsing(FrappeTestCase):
 		)
 
 
-class TestPollGuards(FrappeTestCase):
+class TestPollGuards(IntegrationTestCase):
 	def test_submitted_return_is_not_polled(self):
 		# Filing log rows are not allow-on-submit, so polling a submitted return would
 		# raise UpdateAfterSubmitError instead of quietly doing nothing.
@@ -732,7 +852,7 @@ class _PollClient:
 		return b"TXT"
 
 
-class TestPollClosesUnusableJobs(FrappeTestCase):
+class TestPollClosesUnusableJobs(IntegrationTestCase):
 	def _poll(self, doc, client):
 		with (
 			patch.object(filing.frappe, "get_doc", return_value=doc),
@@ -811,7 +931,7 @@ class _RecordingClient:
 		return self.status
 
 
-class TestPresignedUpload(FrappeTestCase):
+class TestPresignedUpload(IntegrationTestCase):
 	def test_s3_error_body_is_surfaced(self):
 		# A 403 SignatureDoesNotMatch must raise with the S3 body, not log as "uploaded".
 		client = SandboxTDSClient.__new__(SandboxTDSClient)
@@ -857,14 +977,14 @@ class _FakeSession:
 		return frappe._dict(status_code=self._status_code, text=self._text, headers=self._headers)
 
 
-class TestStuckAtCreated(FrappeTestCase):
+class TestStuckAtCreated(IntegrationTestCase):
 	def test_created_has_a_shorter_deadline_than_the_overall_timeout(self):
 		# A job awaiting its payload should fail fast, not burn the full 180 min.
 		self.assertLess(filing.MAX_CREATED_MINUTES, filing.MAX_JOB_AGE_MINUTES)
 		self.assertIn("created", filing.PENDING_STATUSES)
 
 
-class TestSkipValidation(FrappeTestCase):
+class TestSkipValidation(IntegrationTestCase):
 	def test_skipped_status_unblocks_txt_generation(self):
 		self.assertIn(filing.SKIPPED_STATUS, filing.TXT_READY_STATUSES)
 		self.assertIn("Validated", filing.TXT_READY_STATUSES)
@@ -1035,7 +1155,7 @@ def validate_workbook(book, schema):
 	return errors
 
 
-class TestAddressAndContactMapping(FrappeTestCase):
+class TestAddressAndContactMapping(IntegrationTestCase):
 	"""Selecting an Address/Contact must cover every payer field it can."""
 
 	@staticmethod
@@ -1120,7 +1240,7 @@ class TestAddressAndContactMapping(FrappeTestCase):
 					)
 
 
-class TestChallanMonthMapping(FrappeTestCase):
+class TestChallanMonthMapping(IntegrationTestCase):
 	def test_month_derived_from_challan_date(self):
 		from india_payroll.india_payroll.doctype.tds_challan.tds_challan import (
 			deduction_month_from_date,
@@ -1174,7 +1294,7 @@ class TestChallanMonthMapping(FrappeTestCase):
 		self.assertIsNone(sole)
 
 
-class TestSheetJsonWorkbook(FrappeTestCase):
+class TestSheetJsonWorkbook(IntegrationTestCase):
 	"""The uploaded payload must satisfy Sandbox's published workbook schemas.
 
 	A malformed workbook is what produced "TAN mismatch" from the TXT job, so the
@@ -1561,7 +1681,7 @@ class TestSheetJsonWorkbook(FrappeTestCase):
 		)
 
 
-class TestValidationIssues(FrappeTestCase):
+class TestValidationIssues(IntegrationTestCase):
 	def test_report_json_list_becomes_issue_rows(self):
 		content = b'[{"message": "PAN mismatch for row 3"}]'
 		issues = json.loads(filing._issues_json(content, "report.json"))
@@ -1584,7 +1704,7 @@ class TestValidationIssues(FrappeTestCase):
 		self.assertTrue(issues[0]["message"])
 
 
-class TestFvuZipHandling(FrappeTestCase):
+class TestFvuZipHandling(IntegrationTestCase):
 	def test_fvu_member_extracted_from_zip(self):
 		content = _mock_file_bytes("mock://result/fvu.zip")
 		self.assertEqual(filing._extract_from_zip(content, ".fvu"), b"MOCK-FVU-FILE\n")
@@ -1597,7 +1717,7 @@ class TestFvuZipHandling(FrappeTestCase):
 		self.assertIsNone(filing._extract_from_zip(b"not-a-zip", ".fvu"))
 
 
-class TestCredentialResolution(FrappeTestCase):
+class TestCredentialResolution(IntegrationTestCase):
 	"""Sandbox credentials resolve from Payroll Settings or from site config.
 
 	A site provisioned by Frappe Cloud gets the pair through site config; any
@@ -1728,7 +1848,7 @@ class TestCredentialResolution(FrappeTestCase):
 		self.assertEqual(bootinfo["ip_tds_sandbox_mode_from_conf"], 1)
 
 
-class TestCorrectionFVU(FrappeTestCase):
+class TestCorrectionFVU(IntegrationTestCase):
 	def _return(self, **kwargs):
 		return frappe._dict(
 			filing_status="TXT Generated",
@@ -1767,7 +1887,7 @@ class TestCorrectionFVU(FrappeTestCase):
 		self.assertNotIn("conso_file_upload_url", payloads)
 
 
-class TestEFileReceipt(FrappeTestCase):
+class TestEFileReceipt(IntegrationTestCase):
 	def test_receipt_number_is_read_from_the_token_row(self):
 		pdf = _mock_file_bytes("mock://result/receipt.pdf")
 		self.assertEqual(filing.receipt_number_from_pdf(pdf, MOCK_TOKEN_NUMBER), MOCK_RECEIPT_NUMBER)
@@ -1806,15 +1926,66 @@ class TestEFileReceipt(FrappeTestCase):
 		log_error.assert_called_once()
 
 
-class TestTracesPasswordAccess(FrappeTestCase):
+class TestTracesPasswordAccess(IntegrationTestCase):
 	def test_password_change_checks_access_to_the_named_company(self):
 		from india_payroll.india_payroll.tds import challans
 
 		with (
 			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_permission,
-			patch.object(challans, "save_traces_credentials") as save,
+			patch.object(challans, "start_traces_session") as save,
 		):
 			self.assertRaises(frappe.PermissionError, challans.set_traces_password, "Other Co", "secret")
 
 		self.assertEqual(has_permission.call_args.kwargs["doc"].company, "Other Co")
 		save.assert_not_called()
+
+
+class TestLastFailedRequest(IntegrationTestCase):
+	def _log(self, status, error=None, reference_name="RET-LAST-1"):
+		from india_payroll.india_payroll.tds.sandbox_client import INTEGRATION_SERVICE
+
+		log = frappe.get_doc(
+			{
+				"doctype": "Integration Request",
+				"integration_request_service": INTEGRATION_SERVICE,
+				"request_description": "POST https://api.sandbox.co.in/tds/compliance/traces/deductors/challans/search",
+				"status": status,
+				"error": error,
+				"reference_doctype": "TDS Return",
+				"reference_docname": reference_name,
+			}
+		)
+		log.flags.ignore_links = True
+		return log.insert(ignore_permissions=True)
+
+	def test_latest_failure_is_shown(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Completed")
+		log = self._log("Failed", json.dumps({"code": 403, "message": "Insufficient privilege"}))
+		error = get_last_failed_request("TDS Return", "RET-LAST-1")
+		self.assertEqual(error["message"], "Insufficient privilege")
+		self.assertEqual(error["name"], log.name)
+
+	def test_later_success_clears_it(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
+		self._log("Completed")
+		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-1"))
+		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-OTHER"))
+
+	def test_plain_text_and_exception_errors(self):
+		from india_payroll.india_payroll.tds.sandbox_client import _request_error_message
+
+		self.assertEqual(_request_error_message("timed out"), "timed out")
+		self.assertEqual(_request_error_message(json.dumps({"exception": "refused"})), "refused")
+
+	def test_link_hidden_without_access(self):
+		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+
+		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
+		with patch.object(frappe, "has_permission", return_value=False):
+			error = get_last_failed_request("TDS Return", "RET-LAST-1")
+		self.assertIsNone(error["name"])
+		self.assertEqual(error["message"], "Insufficient privilege")
