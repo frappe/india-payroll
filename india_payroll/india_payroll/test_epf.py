@@ -36,8 +36,8 @@ from india_payroll.install import create_epf_components
 # The earning component used as Basic across all EPF tests. Basic is
 # PF-eligible (its name matches the Basic/DA heuristic); formula `base` keeps
 # gross_pay equal to the SSA base for predictable assertions. Only Basic,
-# Dearness Allowance and Retaining Allowance count towards PF wage — see
-# test_pf_wage_counts_only_basic_da_and_retaining_allowance.
+# Dearness Allowance, Retaining Allowance and Special Allowance count towards
+# PF wage, see test_pf_wage_counts_only_basic_da_ra_and_special_allowance.
 _EPF_BASIC_COMPONENT = "EPF Test Basic"
 _EPF_TEST_EARNINGS = [
 	{
@@ -833,10 +833,10 @@ class TestEPF(HRMSTestSuite):
 		)
 		self.assertEqual(self._amount(slip, "deductions", VPF_COMPONENT), _epfo_round(paid_wage * 0.05))
 
-	def test_pf_wage_counts_only_basic_da_and_retaining_allowance(self):
+	def test_pf_wage_counts_only_basic_da_ra_and_special_allowance(self):
 		"""
-		PF wage is an inclusion list: only Basic, Dearness Allowance and
-		Retaining Allowance attract EPF (EPF Act s.6). Every other earning — HRA, conveyance, special allowance — is
+		PF wage is an inclusion list: only Basic, Dearness Allowance, Retaining
+		Allowance and Special Allowance attract EPF. Every other earning (HRA, conveyance, bonus) is
 		ignored, as is anything sourced from an Additional Salary even when the
 		component itself reads as Basic/DA.
 		"""
@@ -860,11 +860,11 @@ class TestEPF(HRMSTestSuite):
 			],
 		)
 
-		# Basic 20,000 + DA 4,000 + RA 1,000. Everything else drops out.
-		self.assertEqual(_compute_pf_wage(doc), 25_000)
+		# Basic 20,000 + DA 4,000 + RA 1,000 + Special 9,000. Everything else drops out.
+		self.assertEqual(_compute_pf_wage(doc), 34_000)
 
 	def test_is_pf_wage_component_heuristic(self):
-		"""The name heuristic recognises Basic/DA/RA spellings and nothing else."""
+		"""The name heuristic recognises Basic/DA/RA/Special Allowance spellings and nothing else."""
 		from india_payroll.india_payroll.epf import is_pf_wage_component
 
 		for name in (
@@ -881,6 +881,9 @@ class TestEPF(HRMSTestSuite):
 			"Retaining Allowance (RA)",
 			"RA",
 			"R.A.",
+			"Special Allowance",
+			"Spl. Allowance",
+			"Spl Allow",
 			"EPF Test Basic",
 		):
 			self.assertTrue(is_pf_wage_component(name), f"{name!r} should be PF wage")
@@ -889,8 +892,8 @@ class TestEPF(HRMSTestSuite):
 			"House Rent Allowance",
 			"HRA",
 			"Conveyance Allowance",
-			"Special Allowance",
 			"Medical Allowance",
+			"Special Bonus",
 			"Performance Bonus",
 			"Leave Encashment",
 			"Daily Allowance",
