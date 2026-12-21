@@ -283,6 +283,7 @@ class TDSReturn(Document):
 		"""Match the period's challans against TRACES, and list TRACES challans not yet recorded."""
 		from india_payroll.india_payroll.doctype.tds_challan.tds_challan import get_challans_for_period
 		from india_payroll.india_payroll.tds.challans import (
+			TDS_TYPE_ORDER,
 			TracesCredentialsRequired,
 			challan_key,
 			recorded_challan_keys,
@@ -316,6 +317,7 @@ class TDSReturn(Document):
 
 		known = recorded_challan_keys(self.company)
 		unrecorded = [summarize(c) for key, c in found.items() if key not in known]
+		unrecorded.sort(key=lambda c: (TDS_TYPE_ORDER.index(c["tds_type"]), str(c["deposit_date"] or "")))
 		return {"recorded": recorded, "unrecorded": unrecorded}
 
 	@frappe.whitelist()
