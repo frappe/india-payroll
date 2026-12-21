@@ -314,6 +314,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Date",
 						label: __("Deposit Date"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{
@@ -321,6 +322,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("BSR Code"),
 						in_list_view: 1,
+						columns: 1,
 						read_only: 1,
 					},
 					{
@@ -328,6 +330,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("Serial"),
 						in_list_view: 1,
+						columns: 1,
 						read_only: 1,
 					},
 					{
@@ -335,6 +338,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Currency",
 						label: __("Amount"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{
@@ -342,6 +346,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("TDS Type"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{
@@ -349,6 +354,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("Section"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{ fieldname: "cin", fieldtype: "Data", label: __("CIN"), read_only: 1 },
