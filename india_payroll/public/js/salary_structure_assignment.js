@@ -2,6 +2,11 @@
 // For license information, please see license.txt
 
 frappe.ui.form.on("Salary Structure Assignment", {
+	epf_applicable: refresh_compensation,
+	eps_member: refresh_compensation,
+	contribute_on_actual_pf_wage: refresh_compensation,
+	is_person_with_disability: refresh_compensation,
+
 	refresh(frm) {
 		// Draft, saved assignments only (the tax regime can only be changed while draft).
 		if (frm.is_new() || frm.doc.docstatus !== 0 || !frm.doc.employee) return;
@@ -24,3 +29,7 @@ frappe.ui.form.on("Salary Structure Assignment", {
 		});
 	},
 });
+
+function refresh_compensation(frm) {
+	frm.trigger("update_compensation");
+}
