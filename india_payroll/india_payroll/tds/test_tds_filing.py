@@ -534,6 +534,24 @@ class TestTracesChallans(IntegrationTestCase):
 		self.assertEqual(values["deposit_amount"], 1928442)
 		self.assertEqual(values["minor_head"], "TDS Payable by Taxpayer (200)")
 
+	def test_summary_marks_salary_and_non_salary_tds(self):
+		from india_payroll.india_payroll.tds import challans
+
+		def tds_type(section_code, *sections):
+			challan = dict(TRACES_CHALLAN, section_code=section_code)
+			challan["tax_breakdown"] = [{"section": s, "tax_amount": 100} for s in sections]
+			return challans.summarize(challan)["tds_type"]
+
+		self.assertEqual(challans.summarize(TRACES_CHALLAN)["tds_type"], "Salary")
+		self.assertEqual(challans.summarize(TRACES_CHALLAN)["section"], "392")
+		self.assertEqual(tds_type("92B"), "Salary")
+		self.assertEqual(tds_type("192", "192"), "Salary")
+		self.assertEqual(tds_type("94C", "393"), "Non-salary")
+		self.assertEqual(tds_type("4JB", "194J"), "Non-salary")
+		self.assertEqual(tds_type("92B", "392", "393"), "Hybrid")
+		self.assertEqual(tds_type("94C", "392"), "Hybrid")
+		self.assertIsNone(tds_type(None))
+
 	def test_search_range_reaches_the_month_after_quarter_end(self):
 		from india_payroll.india_payroll.tds import challans
 

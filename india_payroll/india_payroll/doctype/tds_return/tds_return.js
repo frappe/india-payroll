@@ -248,6 +248,11 @@ function check_challans_on_traces(frm) {
 
 function show_traces_result(frm, result) {
 	const fmt = (value) => format_currency(value, "INR");
+	const tds_types = {
+		Salary: __("Salary"),
+		Hybrid: __("Hybrid"),
+		"Non-salary": __("Non-salary"),
+	};
 	const recorded_rows = result.recorded
 		.map((c) => {
 			const missing = c.traces_status === "Not Found";
@@ -293,7 +298,7 @@ function show_traces_result(frm, result) {
 				fieldtype: "HTML",
 				fieldname: "unrecorded_help",
 				options: `<p class="text-muted">${__(
-					"On TRACES but not recorded here. Select the ones that belong to this return to create draft challans. Challans for other forms (such as non-salary TDS) are listed too."
+					"On TRACES but not recorded here. Select the ones that belong to this return to create draft challans. Salary TDS challans are listed first, then Hybrid ones that pay both salary and non-salary TDS, which this return needs too. Non-salary TDS challans belong to other forms, such as 26Q."
 				)}</p>`,
 			},
 			{
@@ -302,13 +307,14 @@ function show_traces_result(frm, result) {
 				cannot_add_rows: true,
 				cannot_delete_rows: true,
 				in_place_edit: true,
-				data: result.unrecorded,
+				data: result.unrecorded.map((c) => ({ ...c, tds_type: tds_types[c.tds_type] })),
 				fields: [
 					{
 						fieldname: "deposit_date",
 						fieldtype: "Date",
 						label: __("Deposit Date"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{
@@ -316,6 +322,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("BSR Code"),
 						in_list_view: 1,
+						columns: 1,
 						read_only: 1,
 					},
 					{
@@ -323,6 +330,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("Serial"),
 						in_list_view: 1,
+						columns: 1,
 						read_only: 1,
 					},
 					{
@@ -330,6 +338,15 @@ function show_traces_result(frm, result) {
 						fieldtype: "Currency",
 						label: __("Amount"),
 						in_list_view: 1,
+						columns: 2,
+						read_only: 1,
+					},
+					{
+						fieldname: "tds_type",
+						fieldtype: "Data",
+						label: __("TDS Type"),
+						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{
@@ -337,6 +354,7 @@ function show_traces_result(frm, result) {
 						fieldtype: "Data",
 						label: __("Section"),
 						in_list_view: 1,
+						columns: 2,
 						read_only: 1,
 					},
 					{ fieldname: "cin", fieldtype: "Data", label: __("CIN"), read_only: 1 },
