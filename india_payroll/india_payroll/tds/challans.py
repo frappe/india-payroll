@@ -41,6 +41,12 @@ MINOR_HEADS = {
 	"200": "TDS Payable by Taxpayer (200)",
 	"400": "TDS Regular Assessment (400)",
 }
+# 192 and its FVU codes under the 1961 Act, 392 under the 2025 Act
+SALARY_SECTIONS = {"192", "92A", "92B", "92C", "392"}
+SALARY_TDS = "Salary"
+HYBRID_TDS = "Hybrid"
+NON_SALARY_TDS = "Non-salary"
+TDS_TYPE_ORDER = (SALARY_TDS, HYBRID_TDS, NON_SALARY_TDS, None)
 
 
 class TracesCredentialsRequired(frappe.ValidationError):
@@ -288,9 +294,27 @@ def new_challan_values(challan: dict) -> dict:
 	return values
 
 
+def challan_sections(challan: dict) -> list[str]:
+	breakdown = challan.get("tax_breakdown") or []
+	sections = [str(row["section"]).strip() for row in breakdown if row.get("section")]
+	if not sections and challan.get("section_code"):
+		sections = [str(challan["section_code"]).strip()]
+	return sections
+
+
+def tds_type(challan: dict) -> str | None:
+	"""Salary or Non-salary when every section on the challan is one kind, else Hybrid."""
+	sections = [*challan_sections(challan), str(challan.get("section_code") or "").strip()]
+	salary = {s.upper() in SALARY_SECTIONS for s in sections if s}
+	if not salary:
+		return None
+	if len(salary) > 1:
+		return HYBRID_TDS
+	return SALARY_TDS if True in salary else NON_SALARY_TDS
+
+
 def summarize(challan: dict) -> dict:
 	"""What the return's check dialog shows for a TRACES challan."""
-	breakdown = challan.get("tax_breakdown") or []
 	return {
 		"bsr_code": normalize_bsr(challan.get("bsr_code")),
 		"challan_serial": normalize_serial(challan.get("challan_serial")),
@@ -299,8 +323,8 @@ def summarize(challan: dict) -> dict:
 		"cin": challan.get("challan_identification_number"),
 		"status": challan.get("status"),
 		"minor_head": challan.get("minor_head"),
-		"section": ", ".join(row["section"] for row in breakdown if row.get("section"))
-		or challan.get("section_code"),
+		"section": ", ".join(challan_sections(challan)),
+		"tds_type": tds_type(challan),
 	}
 
 

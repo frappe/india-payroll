@@ -4,7 +4,7 @@
 import frappe
 from erpnext.setup.doctype.employee.test_employee import make_employee
 from frappe.utils import flt
-from hrms.hr.doctype.job_offer.job_offer import get_breakup_rows
+from hrms.hr.doctype.job_offer.job_offer import get_breakup_rows, get_components_left_out_of_offer
 from hrms.payroll.doctype.salary_slip.test_salary_slip import make_salary_component
 from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 	create_salary_structure_assignment,
@@ -144,7 +144,7 @@ class TestEmployerContributions(HRMSTestSuite):
 		ssa.epf_applicable = 1
 		ssa.calculate_ctc_and_gross()
 
-		rows = get_breakup_rows(ssa, 12, ssa.ctc)
+		rows = get_breakup_rows(ssa, 12, ssa.ctc, left_out=get_components_left_out_of_offer())
 		labels = [row["fixed_components"] for row in rows]
 		ctc_row = next(row for row in rows if row["is_summary"] and "CTC" in row["fixed_components"])
 
