@@ -74,6 +74,7 @@ def set_slip_employer_contributions(doc) -> None:
 		joining_date=joining_date,
 		relieving_date=relieving_date,
 		date_of_birth=date_of_birth,
+		esi_already_covered=esi.is_covered_earlier_in_period(doc),
 	)
 	amounts = compute_employer_contributions(doc.earnings, config, company=doc.company)
 

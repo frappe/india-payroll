@@ -3,7 +3,7 @@
 
 import frappe
 from erpnext.setup.doctype.employee.test_employee import make_employee
-from frappe.utils import flt
+from frappe.utils import flt, getdate
 from hrms.payroll.doctype.salary_slip.test_salary_slip import make_salary_component
 from hrms.payroll.doctype.salary_structure.salary_structure import make_salary_slip
 from hrms.payroll.doctype.salary_structure.test_salary_structure import (
@@ -20,9 +20,11 @@ from india_payroll.india_payroll.esi import (
 	ESI_WAGE_CEILING,
 	ESI_WAGE_CEILING_DISABILITY,
 	esi_wage,
+	get_contribution_period_start,
 	get_esi_split,
 	is_esi_wage_component,
 )
+from india_payroll.india_payroll.report.esic_register import esic_register
 from india_payroll.install import create_esi_components
 
 # A single formula-based earning component used across all ESI tests.
@@ -100,6 +102,12 @@ class TestESI(HRMSTestSuite):
 			"test_esi_missing_employer_component@indiapayroll.com",
 			"test_esi_wage_basis@indiapayroll.com",
 			"test_esi_no_wage_component@indiapayroll.com",
+			"test_esi_period_raise@indiapayroll.com",
+			"test_esi_period_new@indiapayroll.com",
+			"test_esi_period_draft@indiapayroll.com",
+			"test_esi_period_cancelled@indiapayroll.com",
+			"test_esi_period_never_covered@indiapayroll.com",
+			"test_esi_period_register@indiapayroll.com",
 		]
 		create_esi_components()
 		self._ensure_esi_test_components()
@@ -587,3 +595,103 @@ class TestESI(HRMSTestSuite):
 		self.assertTrue(split.covered)
 		self.assertAlmostEqual(split.employee, 75.0, places=2)
 		self.assertAlmostEqual(split.employer, 325.0, places=2)
+
+	def _make_month_slip(self, email: str, gross_pay: float, start_date: str, end_date: str):
+		"""Insert a slip for one month. The structure is named per month so that a
+		second slip of the same employee can carry a different wage."""
+		_, salary_slip = self._make_salary_slip(
+			email,
+			f"Test ESI Period {email.split('@')[0]} {start_date}",
+			gross_pay,
+			posting_date=start_date,
+			start_date=start_date,
+			end_date=end_date,
+		)
+		salary_slip.insert()
+		return salary_slip
+
+	def test_get_contribution_period_start(self):
+		for date, expected in (
+			("2026-04-01", "2026-04-01"),
+			("2026-09-30", "2026-04-01"),
+			("2026-10-01", "2026-10-01"),
+			("2026-12-31", "2026-10-01"),
+			("2027-01-01", "2026-10-01"),
+			("2027-03-31", "2026-10-01"),
+		):
+			self.assertEqual(get_contribution_period_start(date), getdate(expected), date)
+
+	def test_get_esi_split_already_covered_ignores_ceiling(self):
+		split = get_esi_split(30_000, already_covered=True)
+
+		self.assertTrue(split.covered)
+		self.assertAlmostEqual(split.employee, 225.0, places=2)
+		self.assertAlmostEqual(split.employer, 975.0, places=2)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_coverage_continues_after_raise_within_period(self):
+		email = "test_esi_period_raise@indiapayroll.com"
+		self._make_month_slip(email, 16_000, "2026-10-01", "2026-10-31").submit()
+
+		slip = self._make_month_slip(email, 30_000, "2026-11-01", "2026-11-30")
+
+		self.assertAlmostEqual(self._esi_rows(slip)[0].amount, 225.0, places=2)
+		self.assertAlmostEqual(self._employer_esi_rows(slip)[0].amount, 975.0, places=2)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_coverage_does_not_carry_into_new_period(self):
+		email = "test_esi_period_new@indiapayroll.com"
+		self._make_month_slip(email, 16_000, "2026-09-01", "2026-09-30").submit()
+
+		slip = self._make_month_slip(email, 30_000, "2026-10-01", "2026-10-31")
+
+		self.assertEqual(len(self._esi_rows(slip)), 0)
+		self.assertEqual(len(self._employer_esi_rows(slip)), 0)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_draft_slip_does_not_carry_coverage(self):
+		email = "test_esi_period_draft@indiapayroll.com"
+		earlier = self._make_month_slip(email, 16_000, "2026-10-01", "2026-10-31")
+		self.assertEqual(len(self._esi_rows(earlier)), 1)
+
+		slip = self._make_month_slip(email, 30_000, "2026-11-01", "2026-11-30")
+
+		self.assertEqual(len(self._esi_rows(slip)), 0)
+		self.assertEqual(len(self._employer_esi_rows(slip)), 0)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_cancelled_slip_does_not_carry_coverage(self):
+		email = "test_esi_period_cancelled@indiapayroll.com"
+		earlier = self._make_month_slip(email, 16_000, "2026-10-01", "2026-10-31")
+		self.assertEqual(len(self._esi_rows(earlier)), 1)
+		earlier.submit()
+		earlier.cancel()
+
+		slip = self._make_month_slip(email, 30_000, "2026-11-01", "2026-11-30")
+
+		self.assertEqual(len(self._esi_rows(slip)), 0)
+		self.assertEqual(len(self._employer_esi_rows(slip)), 0)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_never_covered_stays_uncovered_within_period(self):
+		email = "test_esi_period_never_covered@indiapayroll.com"
+		self._make_month_slip(email, 30_000, "2026-10-01", "2026-10-31").submit()
+
+		slip = self._make_month_slip(email, 30_000, "2026-11-01", "2026-11-30")
+
+		self.assertEqual(len(self._esi_rows(slip)), 0)
+		self.assertEqual(len(self._employer_esi_rows(slip)), 0)
+
+	@HRMSTestSuite.change_settings("Payroll Settings", {"enable_esic": 1})
+	def test_register_shows_raised_month_as_covered(self):
+		email = "test_esi_period_register@indiapayroll.com"
+		self._make_month_slip(email, 16_000, "2026-10-01", "2026-10-31").submit()
+		slip = self._make_month_slip(email, 30_000, "2026-11-01", "2026-11-30")
+		slip.submit()
+
+		data = esic_register.get_data({"company": "_Test Company", "month": "November", "year": "2026"})
+		row = next(r for r in data if r["employee"] == slip.employee)
+
+		self.assertEqual(row["coverage_status"], "Covered")
+		self.assertAlmostEqual(row["employee_esi"], 225.0, places=2)
+		self.assertAlmostEqual(row["employer_esi"], 975.0, places=2)

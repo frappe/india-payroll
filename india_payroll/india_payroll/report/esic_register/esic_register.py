@@ -149,6 +149,7 @@ def get_data(filters):
 
 	coverage_filter = filters.get("coverage_status")
 	earnings_by_slip = _get_earnings_by_slip([r.slip for r in rows])
+	slips_with_esi = get_slips_with_deduction([r.slip for r in rows], [ESI_EMPLOYEE_COMPONENT])
 
 	data = []
 	for row in rows:
@@ -162,9 +163,13 @@ def get_data(filters):
 		# mirrors esi.apply_esi: coverage on the full-cycle wage, contribution on the paid wage
 		wages = esi_wage(earnings, "amount")
 		full_wages = esi_wage(earnings, "default_amount")
-		split = get_esi_split(wages, is_person_with_disability=is_pwd, ceiling_gross=full_wages)
+		# a deducted slip stays covered even above the ceiling (contribution period rule)
+		has_esi = row.slip in slips_with_esi
+		split = get_esi_split(
+			wages, is_person_with_disability=is_pwd, ceiling_gross=full_wages, already_covered=has_esi
+		)
 
-		if full_wages > split.ceiling:
+		if full_wages > split.ceiling and not has_esi:
 			status = "Exempt"
 		elif is_pwd:
 			status = "PwD"

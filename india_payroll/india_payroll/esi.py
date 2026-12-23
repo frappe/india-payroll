@@ -1,11 +1,16 @@
+import datetime
 import re
 
 import frappe
-from frappe.utils import flt
+from frappe.utils import flt, getdate
 
 from india_payroll.india_payroll.company_settings import is_statutory_enabled
 from india_payroll.india_payroll.epf import PF_WAGE_COMPONENT_PATTERNS
-from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
+from india_payroll.india_payroll.utils import (
+	append_component_row,
+	get_slip_ssa_values,
+	get_slips_with_deduction,
+)
 
 ESI_EMPLOYEE_COMPONENT = "Employee State Insurance"
 ESI_EMPLOYER_COMPONENT = "Employer State Insurance"
@@ -36,15 +41,42 @@ def is_esi_wage_component(salary_component: str | None) -> bool:
 	return bool(_ESI_WAGE_COMPONENT_RE.search(normalised))
 
 
-def get_esi_split(gross, *, is_person_with_disability=False, ceiling_gross=None) -> frappe._dict:
+def get_contribution_period_start(date) -> datetime.date:
+	"""First day of the ESI contribution period (Apr-Sep or Oct-Mar) containing ``date``."""
+	date = getdate(date)
+	if 4 <= date.month <= 9:
+		return datetime.date(date.year, 4, 1)
+	return datetime.date(date.year if date.month >= 10 else date.year - 1, 10, 1)
+
+
+def is_covered_earlier_in_period(doc) -> bool:
+	"""True when an earlier submitted slip of this contribution period deducted ESI."""
+	slips = frappe.get_all(
+		"Salary Slip",
+		filters=[
+			["employee", "=", doc.employee],
+			["company", "=", doc.company],
+			["docstatus", "=", 1],
+			["start_date", ">=", get_contribution_period_start(doc.start_date)],
+			["start_date", "<", doc.start_date],
+		],
+		pluck="name",
+	)
+	return bool(get_slips_with_deduction(slips, [ESI_EMPLOYEE_COMPONENT]))
+
+
+def get_esi_split(
+	gross, *, is_person_with_disability=False, ceiling_gross=None, already_covered=False
+) -> frappe._dict:
 	"""Split ESI on ``gross`` (the ESI wage) into the employee and employer shares.
 
 	``ceiling_gross`` decides coverage when it differs from the wage levied on -
 	the slip judges coverage on the full-cycle wage but contributes on the paid wage.
+	``already_covered`` keeps coverage on regardless of the ceiling.
 	"""
 	gross = flt(gross)
 	ceiling = ESI_WAGE_CEILING_DISABILITY if is_person_with_disability else ESI_WAGE_CEILING
-	covered = flt(ceiling_gross if ceiling_gross is not None else gross) <= ceiling
+	covered = already_covered or flt(ceiling_gross if ceiling_gross is not None else gross) <= ceiling
 
 	if not covered or gross <= 0:
 		return frappe._dict(covered=False, ceiling=ceiling, employee=0.0, employer=0.0, total=0.0)
@@ -67,7 +99,8 @@ def apply_esi(doc, method=None) -> None:
 	ESI wage is the Basic, Dearness Allowance, Retaining Allowance and Special Allowance earnings
 	on the slip (see ``esi_wage``). Coverage is judged on the full-cycle wage so
 	LOP cannot pull a high earner into ESI, while the contribution follows the
-	wage actually paid. The employer's 3.25% is written by
+	wage actually paid. Once ESI is deducted in a contribution period, coverage
+	lasts until the period ends. The employer's 3.25% is written by
 	``employer_contributions``.
 	"""
 	if not is_statutory_enabled("esic", doc.company):
@@ -87,6 +120,7 @@ def apply_esi(doc, method=None) -> None:
 		esi_wage(doc.earnings, "amount"),
 		is_person_with_disability=bool(is_disabled),
 		ceiling_gross=esi_wage(doc.earnings, "default_amount"),
+		already_covered=is_covered_earlier_in_period(doc),
 	)
 
 	if not split.covered:
@@ -170,5 +204,6 @@ def get_employer_contributions(earnings, config, *, paid_field="amount", company
 		esi_wage(earnings, paid_field),
 		is_person_with_disability=bool(config.get("is_person_with_disability")),
 		ceiling_gross=esi_wage(earnings, "default_amount"),
+		already_covered=bool(config.get("esi_already_covered")),
 	)
 	return {ESI_EMPLOYER_COMPONENT: split.employer}
