@@ -64,11 +64,6 @@ doctype_list_js = {"Salary Structure Assignment": "public/js/salary_structure_as
 # include app icons in desk
 # app_include_icons = "india_payroll/public/icons.svg"
 
-# Boot
-# ----
-
-boot_session = "india_payroll.boot.set_bootinfo"
-
 # Home Pages
 # ----------
 
@@ -154,10 +149,9 @@ before_uninstall = "india_payroll.uninstall.before_uninstall"
 
 scheduler_events = {
 	"cron": {
-		# Poll open Sandbox filing jobs every 5 minutes.
+		# Poll open TDS filing jobs every 5 minutes.
 		"*/5 * * * *": [
 			"india_payroll.india_payroll.tds.filing.poll_open_jobs",
-			"india_payroll.india_payroll.tds.form16.poll_form16_jobs",
 		],
 	},
 }
@@ -199,10 +193,8 @@ doc_events = {
 	},
 	"Payroll Settings": {
 		"validate": [
-			"india_payroll.india_payroll.tds.settings.clear_token_cache_on_change",
 			"india_payroll.india_payroll.company_settings.validate_company_payroll_settings",
 			"india_payroll.india_payroll.tds.settings.validate_tds_filing_settings",
-			"india_payroll.india_payroll.tds.settings.clear_token_cache_on_change",
 		],
 		"on_update": "india_payroll.telemetry.on_payroll_settings_update",
 	},

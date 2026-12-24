@@ -3,14 +3,12 @@
 
 frappe.ui.form.on("Form 16", {
 	refresh(frm) {
-		if (frm.is_new()) return;
+		if (frm.is_new() || (frm.doc.part_a_file && frm.doc.part_b_file)) return;
 
-		frm.add_custom_button(__("Generate Part B"), () => {
-			frm.call("generate_part_b").then(() => frm.reload_doc());
-		});
-
-		frm.add_custom_button(__("Request Part A (TRACES)"), () => {
-			frm.call("request_part_a").then(() => frm.reload_doc());
-		});
+		frm.set_intro(
+			__(
+				"Downloading Part A and Part B from here is not supported yet. Attach the PDFs by hand."
+			)
+		);
 	},
 });

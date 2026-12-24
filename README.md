@@ -32,7 +32,7 @@ Indian payroll is governed by a web of statutory rules: provident fund ceilings,
 - **Employee State Insurance (ESI)**: Deducts the combined ESI contribution for employees within the wage ceiling, with coverage decided on the full monthly gross so a high earner is not wrongly pulled in during a loss-of-pay month.
 - **Professional Tax**: A state-wise slab engine covering monthly and half-yearly states, including special rules such as Maharashtra's February charge, women exemption thresholds, and senior citizen exemptions in Gujarat, Karnataka and Maharashtra.
 - **Labour Welfare Fund (LWF)**: State-wise employee and employer contributions, applied at the correct monthly, half-yearly, or annual frequency for each state.
-- **Income Tax and TDS**: New and old regime slabs, surcharge with marginal relief, quarterly TDS return (Form 24Q) e-filing through the Sandbox API, and Form 16 generation.
+- **Income Tax and TDS**: New and old regime slabs, surcharge with marginal relief, quarterly TDS return (Form 138) preparation and e-filing for Q1 to Q3, and Form 16 records.
 - **Tax Regime Selector**: A guided page where employees declare their exemptions and investments, compare the old and new tax regimes side by side, and lock in the regime that lowers their tax.
 - **Statutory Reports**: Provident Fund Register (with ECR export), ESIC Register, Professional Tax Register, LWF Register, and Bank Mandate Report, each with its own export for filing with the relevant authority.
 

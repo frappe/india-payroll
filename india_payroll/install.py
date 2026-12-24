@@ -157,12 +157,6 @@ INDIA_TAX_SLABS = {
 }
 
 
-TDS_CREDS_FROM_CONF = "frappe.boot.ip_tds_credentials_from_conf"
-TDS_CREDS_ON_SETTINGS = "(doc.tds_api_key && doc.tds_api_secret)"
-TDS_CAN_ENABLE_FILING = f"eval: {TDS_CREDS_FROM_CONF} || {TDS_CREDS_ON_SETTINGS}"
-TDS_FILING_ENABLED = f"eval: doc.enable_tds_filing && ({TDS_CREDS_FROM_CONF} || {TDS_CREDS_ON_SETTINGS})"
-
-
 def get_custom_fields():
 	return {
 		"Payroll Settings": [
@@ -278,86 +272,14 @@ def get_custom_fields():
 				"insert_after": "epf_establishment_code",
 				"collapsible": 1,
 				"collapsible_depends_on": "eval:doc.enable_tds_filing",
-				"description": (
-					"File quarterly salary TDS returns (Form 24Q) through the Sandbox API "
-					"(sandbox.co.in). Sites on Frappe Cloud have credentials provisioned for them; "
-					"any other site enters its own below."
-				),
+				"description": "Prepare and e-file quarterly salary TDS returns (Form 138) from payroll data.",
 			},
 			{
 				"fieldname": "enable_tds_filing",
 				"label": "Enable TDS Return Filing",
 				"fieldtype": "Check",
 				"insert_after": "india_payroll_tds_section",
-				"depends_on": TDS_CAN_ENABLE_FILING,
-			},
-			{
-				"fieldname": "tds_sandbox_mode",
-				"label": "Use Sandbox Test Environment",
-				"fieldtype": "Check",
-				"default": "1",
-				"insert_after": "enable_tds_filing",
-				"depends_on": TDS_FILING_ENABLED,
-				"read_only_depends_on": f"eval: {TDS_CREDS_FROM_CONF}",
-				"description": "When checked, uses Sandbox test credentials. Uncheck for live filings.",
-			},
-			{
-				"fieldname": "tds_credentials_managed_notice",
-				"fieldtype": "HTML",
-				"insert_after": "tds_sandbox_mode",
-				"depends_on": f"eval: {TDS_CREDS_FROM_CONF}",
-				"options": (
-					'<div class="text-muted small">'
-					"Sandbox credentials for this site are provisioned by Frappe Cloud. "
-					"Nothing to configure here."
-					"</div>"
-				),
-			},
-			{
-				"fieldname": "tds_api_key",
-				"label": "Sandbox API Key",
-				"fieldtype": "Password",
-				"insert_after": "tds_credentials_managed_notice",
-				"depends_on": f"eval: !{TDS_CREDS_FROM_CONF}",
-				"translatable": 0,
-			},
-			{
-				"fieldname": "tds_api_secret",
-				"label": "Sandbox API Secret",
-				"fieldtype": "Password",
-				"insert_after": "tds_api_key",
-				"depends_on": f"eval: !{TDS_CREDS_FROM_CONF}",
-			},
-			{
-				"fieldname": "tds_api_version",
-				"label": "Sandbox API Version",
-				"fieldtype": "Data",
-				"default": "1.0.0",
-				"insert_after": "tds_api_secret",
-				"depends_on": f"eval: !{TDS_CREDS_FROM_CONF}",
-				"translatable": 0,
-			},
-			{
-				"fieldname": "india_payroll_tds_cb",
-				"fieldtype": "Column Break",
-				"insert_after": "tds_api_version",
-			},
-			{
-				"fieldname": "tds_access_token",
-				"label": "Cached Access Token",
-				"fieldtype": "Password",
-				"insert_after": "india_payroll_tds_cb",
-				"hidden": 1,
-				"read_only": 1,
-				"description": "Cached Sandbox JWT. Managed automatically; do not edit.",
-			},
-			{
-				"fieldname": "tds_token_expiry",
-				"label": "Access Token Expiry",
-				"fieldtype": "Datetime",
-				"insert_after": "tds_access_token",
-				"hidden": 1,
-				"read_only": 1,
+				"description": "Needs an API key in the site config, as ic_api_secret.",
 			},
 		],
 		"Company": [
@@ -367,7 +289,7 @@ def get_custom_fields():
 				"fieldtype": "Section Break",
 				"insert_after": "tax_id",
 				"collapsible": 1,
-				"description": "Used when filing salary TDS returns (Form 24Q). The company PAN is the Tax ID above.",
+				"description": "Used when filing salary TDS returns (Form 138). The company PAN is the Tax ID above.",
 			},
 			{
 				"fieldname": "tan",

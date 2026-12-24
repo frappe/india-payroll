@@ -38,7 +38,6 @@ FIXED_VOCABULARIES = {
 	"payment_mode": {"Net Banking", "Debit Card", "Over the Counter", "NEFT/RTGS"},
 	"minor_head": {"TDS Payable by Taxpayer (200)", "TDS Regular Assessment (400)"},
 	"regime": {"old", "new"},
-	"part": {"A", "B"},
 }
 
 STATUTORY_COMPONENTS = {
@@ -331,7 +330,3 @@ def on_validation_skipped(doc) -> None:
 
 def on_form16_created(count: int) -> None:
 	capture("form16_created", {"count": count})
-
-
-def on_form16_part_requested(part: str) -> None:
-	capture("form16_part_requested", {"part": part})

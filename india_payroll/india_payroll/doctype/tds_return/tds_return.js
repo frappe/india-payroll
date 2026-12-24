@@ -114,19 +114,12 @@ frappe.ui.form.on("TDS Return", {
 					.catch(() => frappe.dom.unfreeze());
 			});
 
-			const step = (label, method) =>
-				frm.add_custom_button(
-					label,
-					() => {
-						frm.call(method).then(() => frm.reload_doc());
-					},
-					__("File Return")
-				);
-
-			step(__("1. Validate"), "validate_return");
-			step(__("2. Generate TXT"), "generate_txt");
-			step(__("3. Generate FVU"), "generate_fvu");
-			step(__("4. E-File"), "file_return");
+			const unsupported = frm.doc.__onload && frm.doc.__onload.unsupported_reason;
+			if (unsupported) {
+				frm.dashboard.add_comment(unsupported, "yellow", true);
+			} else {
+				add_filing_buttons(frm);
+			}
 
 			if (!frm.doc.csi_file) {
 				frm.add_custom_button(
@@ -142,7 +135,7 @@ frappe.ui.form.on("TDS Return", {
 				__("File Return")
 			);
 
-			if (!VALIDATION_SETTLED.includes(status)) {
+			if (!unsupported && !VALIDATION_SETTLED.includes(status)) {
 				frm.add_custom_button(
 					__("Skip Validation"),
 					() => prompt_skip_validation(frm),
@@ -177,58 +170,322 @@ frappe.ui.form.on("TDS Return", {
 				: "orange"
 		);
 
-		render_sandbox_error(frm);
+		render_api_error(frm);
 		render_validation_issues(frm);
 	},
 });
 
-// CSI download is OTP-verified against the deductor's TRACES-registered mobile,
-// so it runs in two user-driven steps rather than inside the filing job.
+function add_filing_buttons(frm) {
+	const step = (label, action) => frm.add_custom_button(label, action, __("File Return"));
+	const run = (method) => () => frm.call(method).then(() => frm.reload_doc());
+
+	step(__("1. Validate"), run("validate_return"));
+	step(__("2. Generate TXT"), run("generate_txt"));
+	step(__("3. Generate FVU"), run("generate_fvu"));
+	step(__("4. E-File"), () => e_file(frm));
+}
+
+// The portal sends an OTP before it gives the CSI file, so the download runs in two
+// user-driven steps rather than inside the filing job.
 function prompt_csi_otp(frm) {
 	frappe.prompt(
 		[
 			{
 				fieldname: "mobile_number",
 				fieldtype: "Data",
-				label: __("TRACES Mobile Number"),
+				label: __("Mobile Number"),
 				default: frm.doc.csi_mobile_number,
 				reqd: 1,
-				description: __("The OTP is sent to this number by TRACES."),
+				description: __("The e-filing portal sends the OTP to this number."),
 			},
 			{
 				fieldname: "reason",
 				fieldtype: "Small Text",
 				label: __("Reason"),
-				default: __("CSI file for Form {0} {1} {2} TDS return filing", [
-					frm.doc.form_type,
+				default: __("CSI file for the {0} {1} TDS return", [
 					frm.doc.quarter,
 					frm.doc.financial_year,
 				]),
 				reqd: 1,
-				description: __("At least 20 characters, as required by TRACES."),
+				description: __("At least 20 characters."),
 			},
 		],
 		(values) => {
-			frm.call("request_csi_otp", values).then(() => {
-				frappe.prompt(
-					[{ fieldname: "otp", fieldtype: "Data", label: __("OTP"), reqd: 1 }],
-					(entered) => {
-						frm.call("submit_csi_otp", { otp: entered.otp }).then(() => {
-							frm.reload_doc();
-							frappe.show_alert({
-								message: __("CSI file attached."),
-								indicator: "green",
-							});
-						});
-					},
-					__("Enter the OTP sent by TRACES"),
-					__("Download CSI")
-				);
-			});
+			frm.call("request_csi_otp", values).then(() => prompt_csi_code(frm));
 		},
 		__("Fetch CSI File"),
 		__("Send OTP")
 	);
+}
+
+function prompt_csi_code(frm, description) {
+	frappe.prompt(
+		[{ fieldname: "otp", fieldtype: "Data", label: __("OTP"), reqd: 1, description }],
+		(values) => {
+			frm.call({
+				method: "submit_csi_otp",
+				doc: frm.doc,
+				args: values,
+				freeze: true,
+				freeze_message: __("Downloading the CSI file..."),
+			}).then((r) => {
+				const { csi_file, message, attempts_left } = r.message;
+				if (csi_file) {
+					frm.reload_doc();
+					frappe.show_alert({ message: __("CSI file attached."), indicator: "green" });
+				} else if (attempts_left) {
+					prompt_csi_code(frm, with_attempts(message, attempts_left));
+				} else {
+					frappe.msgprint({ message, title: __("Fetch CSI File"), indicator: "red" });
+				}
+			});
+		},
+		__("Enter the OTP"),
+		__("Download CSI")
+	);
+}
+
+function with_attempts(message, attempts_left) {
+	return `${frappe.utils.escape_html(message || "")} ${__("Attempts left: {0}", [
+		attempts_left,
+	])}`;
+}
+
+const EFILE_POLL_SECONDS = 4;
+const EFILE_MAX_POLLS = 45;
+const EFILE_METHODS = {
+	aadhaar_otp: __("Send an OTP to the mobile linked with Aadhaar"),
+	bank_evc: __("Send an EVC to the mobile of the bank account"),
+	demat_evc: __("Send an EVC to the mobile of the demat account"),
+	aadhaar_otp_existing: __("Use an Aadhaar OTP received earlier"),
+	evc_existing: __("Use an EVC received earlier"),
+};
+
+function efile_call(frm, method, args, freeze_message) {
+	return frappe
+		.call({
+			method: `india_payroll.india_payroll.tds.efile.${method}`,
+			args: { return_name: frm.doc.name, ...args },
+			freeze: true,
+			freeze_message,
+		})
+		.then((r) => r.message);
+}
+
+function e_file(frm) {
+	if (frm.doc.filing_status === "Filing") {
+		efile_call(frm, "get_status").then((job) => show_efile_job(frm, job));
+	} else if (is_filing_unconfirmed(frm)) {
+		prompt_unconfirmed_filing(frm);
+	} else {
+		prompt_efile_password(frm);
+	}
+}
+
+function prompt_efile_password(frm, args = {}) {
+	frappe.prompt(
+		[
+			{
+				fieldname: "note",
+				fieldtype: "HTML",
+				options: `<p class="text-muted">${__(
+					"Do not log in to the e-filing portal with this TAN until the filing is done: it would end the filing. The TAN's principal contact gets a code, so have them ready."
+				)}</p>`,
+			},
+			{
+				fieldname: "password",
+				fieldtype: "Password",
+				label: __("E-Filing Portal Password for {0}", [frm.doc.tan]),
+				reqd: 1,
+				description: __("Used for this login only. It is not saved."),
+			},
+		],
+		({ password }) =>
+			efile_call(frm, "start", { ...args, password }, __("Starting...")).then((job) =>
+				frm.reload_doc().then(() => show_efile_job(frm, job))
+			),
+		__("E-File Return"),
+		__("Log In")
+	);
+}
+
+// Shows whatever the job needs from the person next, until it ends.
+function show_efile_job(frm, job, polls = 0) {
+	const error = job.error || {};
+
+	if (job.status === "ready") {
+		prompt_efile_method(frm, job);
+	} else if (job.status === "awaiting_code") {
+		prompt_efile_code(frm, job);
+	} else if (job.status === "succeeded") {
+		frm.reload_doc();
+		frappe.msgprint({
+			message: __(
+				"Filed. The token number is {0}. Download the receipt from the portal and attach it here.",
+				[job.acknowledgement_number]
+			),
+			title: __("E-File Return"),
+			indicator: "green",
+		});
+	} else if (error.code === "session_active") {
+		frm.reload_doc().then(() =>
+			frappe.confirm(
+				__(
+					"Someone is logged in to the portal with this TAN. End their session and continue?"
+				),
+				() => prompt_efile_password(frm, { end_other_session: 1 })
+			)
+		);
+	} else if (["failed", "closed"].includes(job.status)) {
+		frm.reload_doc().then(() => {
+			if (is_filing_unconfirmed(frm)) {
+				prompt_unconfirmed_filing(frm);
+			} else if (error.message && error.code !== "cancelled") {
+				frappe.msgprint({
+					message: frappe.utils.escape_html(error.message),
+					title: __("E-File Return"),
+					indicator: "red",
+				});
+			}
+		});
+	} else if (polls < EFILE_MAX_POLLS) {
+		frappe.dom.freeze(__("Working on the e-filing portal. This can take a minute."));
+		setTimeout(() => {
+			frappe.dom.unfreeze();
+			efile_call(frm, "get_status").then((next) => show_efile_job(frm, next, polls + 1));
+		}, EFILE_POLL_SECONDS * 1000);
+	} else {
+		frm.reload_doc();
+		frappe.msgprint(
+			__("The portal is slow. Press E-File again in a few minutes to continue.")
+		);
+	}
+}
+
+function efile_dialog(frm, { title, fields, label, action }) {
+	const dialog = new frappe.ui.Dialog({
+		title,
+		fields,
+		primary_action_label: label,
+		primary_action(values) {
+			dialog.hide();
+			action(values);
+		},
+		secondary_action_label: __("Cancel Filing"),
+		secondary_action() {
+			dialog.hide();
+			efile_call(frm, "cancel").then((job) => show_efile_job(frm, job));
+		},
+	});
+	dialog.show();
+	return dialog;
+}
+
+function efile_message(job) {
+	const message = job.message || (job.error && job.error.message);
+	return {
+		fieldtype: "HTML",
+		fieldname: "message",
+		options: message
+			? `<div class="alert alert-warning">${frappe.utils.escape_html(message)}</div>`
+			: "",
+	};
+}
+
+function prompt_efile_method(frm, job) {
+	efile_dialog(frm, {
+		title: __("Verify the Filing"),
+		label: __("Continue"),
+		fields: [
+			efile_message(job),
+			{
+				fieldname: "method",
+				fieldtype: "Select",
+				label: __("How will the principal contact verify it?"),
+				options: (job.available_methods || []).map((value) => ({
+					value,
+					label: EFILE_METHODS[value] || value,
+				})),
+				reqd: 1,
+			},
+		],
+		action: ({ method }) =>
+			efile_call(frm, "send_code", { method })
+				.then((next) => show_efile_job(frm, next))
+				.catch(() => prompt_efile_method(frm, job)),
+	});
+}
+
+function prompt_efile_code(frm, job) {
+	const description = [
+		job.masked_mobile && __("Sent to {0}.", [frappe.utils.escape_html(job.masked_mobile)]),
+		job.attempts_left && __("Attempts left: {0}", [job.attempts_left]),
+	];
+	const dialog = efile_dialog(frm, {
+		title: __("File the Return"),
+		label: __("File Return"),
+		fields: [
+			efile_message(job),
+			{
+				fieldname: "code",
+				fieldtype: "Data",
+				label: __("Code"),
+				reqd: 1,
+				description: description.filter(Boolean).join(" "),
+			},
+		],
+		action: ({ code }) =>
+			efile_call(frm, "verify", { code }, __("Filing the return..."))
+				.then((next) => show_efile_job(frm, next))
+				// The answer was lost, not the filing: ask what became of it.
+				.catch(() =>
+					efile_call(frm, "get_status").then((next) => show_efile_job(frm, next))
+				),
+	});
+
+	if (job.method && !job.method.endsWith("_existing")) {
+		dialog.add_custom_action(__("Send Another Code"), () => {
+			dialog.hide();
+			efile_call(frm, "send_code", { method: job.method })
+				.then((next) => show_efile_job(frm, next))
+				.catch(() => prompt_efile_code(frm, job));
+		});
+	}
+}
+
+function is_filing_unconfirmed(frm) {
+	return frm.doc.__onload && frm.doc.__onload.filing_unconfirmed;
+}
+
+// The last attempt may have filed the return. Only the portal can tell, so ask the person.
+function prompt_unconfirmed_filing(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Was This Return Filed?"),
+		fields: [
+			{
+				fieldname: "note",
+				fieldtype: "HTML",
+				options: `<p>${__(
+					"The portal did not confirm the last attempt. Look for this return in the filed forms on the e-filing portal. If it is there, enter its details here. File again only if it is not."
+				)}</p>`,
+			},
+			{ fieldname: "token_number", fieldtype: "Data", label: __("Token Number"), reqd: 1 },
+			{ fieldname: "filing_date", fieldtype: "Datetime", label: __("Filing Date"), reqd: 1 },
+		],
+		primary_action_label: __("It Is Filed"),
+		primary_action(values) {
+			efile_call(frm, "record_filing", values).then(() => {
+				dialog.hide();
+				frm.reload_doc();
+			});
+		},
+		secondary_action_label: __("It Is Not There, File Again"),
+		secondary_action() {
+			dialog.hide();
+			prompt_efile_password(frm, { confirmed_not_filed: 1 });
+		},
+	});
+	dialog.show();
 }
 
 function check_challans_on_traces(frm) {
@@ -416,7 +673,7 @@ function prompt_skip_validation(frm) {
 				fieldname: "warning",
 				fieldtype: "HTML",
 				options: `<div class="alert alert-warning">${__(
-					"This skips Sandbox's potential-notice check only. Reconciliation and PAN checks still run, but the return will be filed without Sandbox screening it for issues that could trigger a notice. The reason below is recorded on the return."
+					"This skips the potential-notice check only. Reconciliation and PAN checks still run, but the return will be filed without screening it for issues that could trigger a notice. The reason below is recorded on the return."
 				)}</div>`,
 			},
 			{
@@ -435,13 +692,13 @@ function prompt_skip_validation(frm) {
 				});
 			});
 		},
-		__("Skip Sandbox Validation"),
+		__("Skip Validation"),
 		__("Skip Validation")
 	);
 }
 
-function render_sandbox_error(frm) {
-	const error = frm.doc.__onload && frm.doc.__onload.sandbox_error;
+function render_api_error(frm) {
+	const error = frm.doc.__onload && frm.doc.__onload.api_error;
 	if (!error) return;
 
 	const link = error.name
@@ -454,7 +711,7 @@ function render_sandbox_error(frm) {
 		: "";
 	frm.dashboard.add_comment(
 		`<b>${__(
-			"Last Sandbox call failed"
+			"Last API call failed"
 		)}</b> <span class="text-muted">(${frappe.datetime.prettyDate(
 			error.creation
 		)})</span>: ${frappe.utils.escape_html(error.message)}${link}`,

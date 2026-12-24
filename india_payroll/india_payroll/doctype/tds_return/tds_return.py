@@ -72,6 +72,7 @@ class TDSReturn(Document):
 		form_27a: DF.Attach | None
 		form_type: DF.Literal["24Q"]
 		fvu_file: DF.Attach | None
+		no_previous_statement: DF.Check
 		pan: DF.Data | None
 		previous_receipt_number: DF.Data | None
 		quarter: DF.Literal["Q1", "Q2", "Q3", "Q4"]
@@ -91,14 +92,20 @@ class TDSReturn(Document):
 	# end: auto-generated types
 
 	def onload(self) -> None:
-		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
+		from india_payroll.india_payroll.tds.api_client import get_last_failed_request
+		from india_payroll.india_payroll.tds.efile import is_unconfirmed
+		from india_payroll.india_payroll.tds.filing import unsupported_reason
 
-		self.set_onload("sandbox_error", get_last_failed_request(self.doctype, self.name))
+		self.set_onload("api_error", get_last_failed_request(self.doctype, self.name))
+		self.set_onload("unsupported_reason", unsupported_reason(self))
+		self.set_onload("filing_unconfirmed", is_unconfirmed(self))
 
 	def validate(self) -> None:
 		self.set_missing_deductor_values()
 		self.pull_address_and_contact()
 		self.validate_identity()
+		self.set_previous_receipt_number()
+		self.set_receipt_number()
 		self.validate_deductees()
 		self.calculate_totals()
 		if not self.filing_status:
@@ -155,6 +162,26 @@ class TDSReturn(Document):
 				)
 			)
 
+	def before_update_after_submit(self) -> None:
+		self.set_receipt_number()
+
+	def set_previous_receipt_number(self) -> None:
+		from india_payroll.india_payroll.tds.statement import previous_quarter_token
+
+		if self.return_type != "Original" or self.no_previous_statement:
+			return
+		if not self.previous_receipt_number:
+			self.previous_receipt_number = previous_quarter_token(self)
+
+	def set_receipt_number(self) -> None:
+		"""Read the receipt number off the receipt, which is downloaded from the portal by hand."""
+		from india_payroll.india_payroll.tds.filing import _read_attachment, receipt_number_from_pdf
+
+		if self.receipt_file and not self.acknowledgement_number:
+			self.acknowledgement_number = receipt_number_from_pdf(
+				_read_attachment(self.receipt_file), self.token_number
+			)
+
 	def validate_deductees(self) -> None:
 		invalid = []
 		for row in self.deductees:
@@ -179,9 +206,7 @@ class TDSReturn(Document):
 
 	def before_submit(self) -> None:
 		if self.filing_status not in ("Filed", "Accepted"):
-			frappe.throw(
-				_("A TDS Return can only be submitted after it has been successfully filed with Sandbox.")
-			)
+			frappe.throw(_("A TDS Return can only be submitted after it has been successfully filed."))
 
 	# -------------------------------------------------------------- helpers
 	def add_action(
@@ -246,9 +271,10 @@ class TDSReturn(Document):
 
 	@frappe.whitelist()
 	def request_csi_otp(self, mobile_number: str | None = None, reason: str | None = None) -> str:
-		"""Step 1 of the CSI download: Sandbox sends an OTP to the deductor."""
-		from india_payroll.india_payroll.tds.csi import get_csi_date_range, request_csi_otp
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
+		"""Step 1 of the CSI download: the portal sends an OTP to the deductor."""
+		from india_payroll.india_payroll.tds.api_client import TDSClient
+		from india_payroll.india_payroll.tds.csi import get_csi_date_range, request_csi
+		from india_payroll.india_payroll.tds.validators import normalize_tax_year
 
 		self.check_permission("write")
 		mobile = mobile_number or self.csi_mobile_number
@@ -257,26 +283,38 @@ class TDSReturn(Document):
 			self.form_type, self.quarter, self.financial_year
 		)
 
-		reference_id = request_csi_otp(SandboxTDSClient(), self.tan, mobile, start, end, reason)
-		self.db_set({"csi_reference_id": reference_id, "csi_mobile_number": mobile})
-		return reference_id
+		request_id = request_csi(
+			TDSClient(), self.tan, mobile, normalize_tax_year(self.financial_year), start, end, reason
+		)
+		self.db_set({"csi_reference_id": request_id, "csi_mobile_number": mobile})
+		return request_id
 
 	@frappe.whitelist()
-	def submit_csi_otp(self, otp: str) -> str:
-		"""Step 2: exchange the OTP for the CSI file and attach it."""
+	def submit_csi_otp(self, otp: str) -> dict:
+		"""Step 2: exchange the OTP for the CSI file and attach it, or say what was wrong with it."""
+		from india_payroll.india_payroll.tds.api_client import TDSClient
 		from india_payroll.india_payroll.tds.csi import validate_csi_content, verify_csi_otp
-		from india_payroll.india_payroll.tds.filing import _attach
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
+		from india_payroll.india_payroll.tds.filing import SUCCEEDED, _attach
 
+		frappe.form_dict.pop("args", None)  # has the OTP, and an Error Log entry shows the request's values
 		self.check_permission("write")
 		if not self.csi_reference_id:
 			frappe.throw(_("Request the CSI OTP first."))
 
-		content = verify_csi_otp(SandboxTDSClient(), self.csi_reference_id, otp)
+		client = TDSClient()
+		result = verify_csi_otp(client, self.csi_reference_id, otp)
+		if result["status"] != SUCCEEDED:
+			# The same OTP request takes a few more tries, unless it has failed altogether.
+			return {
+				"message": (result.get("error") or {}).get("message"),
+				"attempts_left": result.get("attempts_left") if result["status"] == "otp_sent" else 0,
+			}
+
+		content = client.fetch_file(result["output_url"])
 		validate_csi_content(content, self.tan)
 		_attach(self, "csi_file", f"{self.tan}-{self.quarter}.csi", content)
 		self.db_set("csi_reference_id", None)
-		return self.csi_file
+		return {"csi_file": self.csi_file}
 
 	@frappe.whitelist()
 	def check_challans_on_traces(self) -> dict:
@@ -324,6 +362,7 @@ class TDSReturn(Document):
 	def import_traces_challans(self, challans: list | str) -> list[str]:
 		"""Create draft TDS Challans for TRACES challans, picked by BSR code, serial and date."""
 		from india_payroll.india_payroll.tds.challans import (
+			TracesCredentialsRequired,
 			challan_key,
 			new_challan_values,
 			recorded_challan_keys,
@@ -336,8 +375,14 @@ class TDSReturn(Document):
 		wanted = {challan_key(c["bsr_code"], c["challan_serial"], c["deposit_date"]) for c in challans}
 		wanted -= recorded_challan_keys(self.company)
 
+		try:
+			found = self._search_traces_challans()
+		except TracesCredentialsRequired:
+			# It is only kept for a few minutes, and the list may have been open for longer.
+			frappe.throw(_("The TRACES login has ended. Run 'Check Challans on TRACES' again."))
+
 		created = []
-		for challan in self._search_traces_challans():
+		for challan in found:
 			if traces_key(challan) not in wanted:
 				continue
 			doc = frappe.new_doc("TDS Challan")
@@ -354,12 +399,12 @@ class TDSReturn(Document):
 		return created
 
 	def _search_traces_challans(self) -> list[dict]:
+		from india_payroll.india_payroll.tds.api_client import TDSClient
 		from india_payroll.india_payroll.tds.challans import get_search_range, search_challans
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
 
 		start, end = get_search_range(self.company, self.financial_year, self.quarter)
 		return search_challans(
-			SandboxTDSClient(),
+			TDSClient(),
 			self.tan,
 			start,
 			end,
@@ -384,9 +429,3 @@ class TDSReturn(Document):
 		from india_payroll.india_payroll.tds.filing import enqueue_step
 
 		return enqueue_step(self.name, "generate_fvu")
-
-	@frappe.whitelist()
-	def file_return(self) -> str:
-		from india_payroll.india_payroll.tds.filing import enqueue_step
-
-		return enqueue_step(self.name, "e_file")
