@@ -24,7 +24,7 @@ from india_payroll.india_payroll.report.employee_provident_fund_register import 
 from india_payroll.india_payroll.report.esic_register import esic_register
 from india_payroll.india_payroll.report.lwf_register import lwf_register
 from india_payroll.india_payroll.test_company_settings import create_company
-from india_payroll.install import create_epf_components, create_esi_components, create_lwf_component
+from india_payroll.install import create_epf_components, create_esi_components, create_lwf_components
 
 _SLIP_COMPANY = "_Test Company"
 _OTHER_COMPANY = "India Payroll MC Company A"
@@ -61,7 +61,7 @@ class TestReportCompanyGate(HRMSTestSuite):
 
 	def setUp(self):
 		create_esi_components()
-		create_lwf_component()
+		create_lwf_components()
 		create_epf_components()
 		create_company(_OTHER_COMPANY, "IPMCA")
 

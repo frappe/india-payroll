@@ -7,16 +7,28 @@ entry; neither hook below changes.
 
 import frappe
 from frappe.utils import flt
+from hrms.payroll.doctype.salary_structure_assignment.salary_structure_assignment import PERIODS_PER_YEAR
 
-from india_payroll.india_payroll import epf, esi
+from india_payroll.india_payroll import epf, esi, lwf
 from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
-CONTRIBUTION_SOURCES = (esi.get_employer_contributions, epf.get_employer_contributions)
+CONTRIBUTION_SOURCES = (
+	esi.get_employer_contributions,
+	epf.get_employer_contributions,
+	lwf.get_employer_contributions,
+)
 
 LEFT_OUT_OF_OFFER = (epf.EDLI_COMPONENT, epf.EPF_ADMIN_COMPONENT)
 
 # assignment fields the sources read
-CONFIG_FIELDS = ("is_person_with_disability", "epf_applicable", "contribute_on_actual_pf_wage", "eps_member")
+CONFIG_FIELDS = (
+	"is_person_with_disability",
+	"epf_applicable",
+	"contribute_on_actual_pf_wage",
+	"eps_member",
+	"employment_state",
+	"lwf_exempted",
+)
 
 
 def compute_employer_contributions(earnings, config, *, paid_field="amount", company=None) -> dict:
@@ -35,7 +47,12 @@ def apply_regional_ctc_components(assignment, rows_by_type, data) -> None:
 	"""Regional CTC hook -- without it, CTC understates the employer's cost."""
 	earnings = rows_by_type.get("earnings") or []
 	config = frappe._dict({field: assignment.get(field) for field in CONFIG_FIELDS})
+	payroll_frequency = frappe.get_cached_value(
+		"Salary Structure", assignment.salary_structure, "payroll_frequency"
+	)
 	config.update(
+		# set for CTC only: a cost not due every period is spread over the year
+		periods_per_year=PERIODS_PER_YEAR.get(payroll_frequency, 12),
 		start_date=data.get("start_date"),
 		end_date=data.get("end_date"),
 		date_of_birth=_get_date_of_birth(assignment.employee),
