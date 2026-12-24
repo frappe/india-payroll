@@ -1,7 +1,6 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
-import frappe
 from frappe.model.document import Document
 
 
@@ -33,14 +32,4 @@ class Form16(Document):
 		traces_request_id: DF.Data | None
 	# end: auto-generated types
 
-	@frappe.whitelist()
-	def generate_part_b(self) -> str:
-		from india_payroll.india_payroll.tds.form16 import enqueue_part_b
-
-		return enqueue_part_b(self.name)
-
-	@frappe.whitelist()
-	def request_part_a(self) -> str:
-		from india_payroll.india_payroll.tds.form16 import enqueue_part_a
-
-		return enqueue_part_a(self.name)
+	pass

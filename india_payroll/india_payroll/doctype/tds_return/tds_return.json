@@ -16,6 +16,7 @@
   "filing_config_section",
   "return_type",
   "previous_receipt_number",
+  "no_previous_statement",
   "column_break_cfg",
   "filing_status",
   "deductor_section",
@@ -165,12 +166,20 @@
    "options": "Original\nRevised"
   },
   {
-   "depends_on": "eval:doc.return_type=='Revised'",
-   "description": "15-digit provisional receipt number of the original/last accepted return.",
+   "depends_on": "eval:!doc.no_previous_statement",
+   "description": "15-digit token number of the last Form 138 filed for this TAN, or of the return being revised.",
    "fieldname": "previous_receipt_number",
    "fieldtype": "Data",
    "label": "Previous Receipt Number",
    "mandatory_depends_on": "eval:doc.return_type=='Revised'"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.return_type=='Original'",
+   "description": "Tick this if no Form 138 was filed for this TAN before this one.",
+   "fieldname": "no_previous_statement",
+   "fieldtype": "Check",
+   "label": "No Earlier Form 138"
   },
   {
    "fieldname": "column_break_cfg",
@@ -287,7 +296,7 @@
   {
    "fieldname": "txt_file",
    "fieldtype": "Attach",
-   "label": "Form 24Q TXT",
+   "label": "Statement TXT",
    "read_only": 1
   },
   {
@@ -306,7 +315,7 @@
   {
    "fieldname": "sheet_json_file",
    "fieldtype": "Attach",
-   "label": "Sheet JSON (audit)",
+   "label": "Statement JSON (audit)",
    "read_only": 1
   },
   {
@@ -331,24 +340,27 @@
    "label": "Acknowledgement"
   },
   {
-   "description": "15-digit token number printed on the receipt. A correction return quotes it as the previous receipt number.",
+   "description": "15-digit token number of the filed return. The next quarter's return quotes it.",
    "fieldname": "token_number",
    "fieldtype": "Data",
    "label": "Token Number",
    "read_only": 1
   },
   {
-   "description": "8-character receipt number printed on the receipt, quoted on TDS certificates.",
+   "allow_on_submit": 1,
+   "description": "8-character receipt number printed on the receipt, quoted on TDS certificates. Read from the receipt when it is attached.",
    "fieldname": "acknowledgement_number",
    "fieldtype": "Data",
    "label": "Provisional Receipt Number",
-   "read_only": 1
+   "read_only_depends_on": "eval:!['Filed', 'Accepted'].includes(doc.filing_status)"
   },
   {
+   "allow_on_submit": 1,
+   "description": "Download the receipt from the e-filing portal and attach it here.",
    "fieldname": "receipt_file",
    "fieldtype": "Attach",
    "label": "Provisional Receipt",
-   "read_only": 1
+   "read_only_depends_on": "eval:!['Filed', 'Accepted'].includes(doc.filing_status)"
   },
   {
    "fieldname": "column_break_ack",
@@ -575,10 +587,10 @@
    "read_only": 1
   },
   {
-   "description": "Mobile registered with TRACES for the deductor; the CSI OTP is sent here.",
+   "description": "The OTP for the CSI download is sent to this mobile.",
    "fieldname": "csi_mobile_number",
    "fieldtype": "Data",
-   "label": "TRACES Mobile Number"
+   "label": "CSI Mobile Number"
   },
   {
    "description": "Selecting an address fills the address fields below.",
@@ -612,7 +624,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-11-02 12:00:00.000000",
+ "modified": "2026-12-24 12:00:00.000000",
  "module": "India Payroll",
  "name": "TDS Return",
  "naming_rule": "Expression",

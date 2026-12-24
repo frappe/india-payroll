@@ -12,9 +12,8 @@ TAN_PATTERN = re.compile(r"^[A-Z]{4}[0-9]{5}[A-Z]$")
 PAN_PLACEHOLDERS = frozenset({"PANNOTAVBL", "PANAPPLIED", "PANINVALID"})
 
 # The Income-tax Act 2025 renumbered the quarterly TDS/TCS statements with effect
-# from 1 April 2026: 24Q -> 138, 26Q -> 140, 27Q -> 144, 27EQ -> 143. Sandbox's
-# reports/FVU/e-file endpoints take the new codes plus a "TY YYYY-YY" tax year;
-# the analytics endpoint still documents the old codes with "FY YYYY-YY".
+# from 1 April 2026: 24Q -> 138, 26Q -> 140, 27Q -> 144, 27EQ -> 143.
+# The new forms go with a "TY YYYY-YY" tax year.
 NEW_ACT_FIRST_YEAR = 2026
 FORM_CODES = {"24Q": "138", "26Q": "140", "27Q": "144", "27EQ": "143"}
 
@@ -63,22 +62,13 @@ def financial_year_start(fy: str) -> int:
 	return int(digits[0])
 
 
-def _year_label(prefix: str, fy: str) -> str:
-	start = financial_year_start(fy)
-	return f"{prefix} {start}-{str((start + 1) % 100).zfill(2)}"
-
-
-def normalize_financial_year(fy: str) -> str:
-	"""Return a Sandbox-style financial year label, e.g. 'FY 2024-25'.
-
-	Accepts '2024-25', '2024-2025', 'FY 2024-25' and ERPNext fiscal-year names.
-	"""
-	return _year_label("FY", fy)
-
-
 def normalize_tax_year(fy: str) -> str:
-	"""Return a Sandbox-style tax year label, e.g. 'TY 2026-27'."""
-	return _year_label("TY", fy)
+	"""Return a tax year label, e.g. 'TY 2026-27'.
+
+	Accepts '2026-27', '2026-2027', 'FY 2026-27' and ERPNext fiscal-year names.
+	"""
+	start = financial_year_start(fy)
+	return f"TY {start}-{str((start + 1) % 100).zfill(2)}"
 
 
 def uses_new_act(fy: str) -> bool:
@@ -86,7 +76,7 @@ def uses_new_act(fy: str) -> bool:
 
 
 def form_code(form_type: str, fy: str) -> str:
-	"""Return the form identifier Sandbox expects for the given period."""
+	"""Return the form's number in the given period."""
 	if uses_new_act(fy):
 		return FORM_CODES.get(form_type, form_type)
 	return form_type

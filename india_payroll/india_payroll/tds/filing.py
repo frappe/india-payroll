@@ -1,51 +1,64 @@
-"""Orchestration for the Form 24Q (Form 138 from TY 2026-27) filing pipeline.
+"""Orchestration for the Form 138 filing pipeline (Form 24Q before TY 2026-27).
 
-Each step is a separate, user-triggered background job that submits an async
-job to Sandbox and records it in the return's filing log. A scheduled poller
-(`poll_open_jobs`) advances open jobs: on completion it stores the resulting
-file/acknowledgement and moves the return to the next status.
+The first three steps are separate, user-triggered background jobs. Each submits an
+async job to the TDS API and records it in the return's filing log. A scheduled poller
+(`poll_open_jobs`) advances open jobs: on completion it stores the resulting file and
+moves the return to the next status.
 
     validate -> generate_txt -> generate_fvu -> e_file
 
-Every step follows Sandbox's job-based contract: POST creates a job and returns
-presigned S3 URLs, the payload is PUT to those URLs (which is what triggers
-processing), and a GET with ?job_id= polls until the job reaches a terminal
-status. Endpoint paths are overridable via site_config.
+Every step has the same contract: POST creates a job and returns signed upload URLs, the
+payload is PUT to those URLs (which is what triggers processing), and GET reads the job
+until it is `succeeded` or `failed`. E-filing also needs a password and a code from a
+person while the job runs, so it is driven from the return: see `efile.py`.
 """
 
-import base64
+import hashlib
+import hmac
 import io
 import json
 import re
 import zipfile
+from datetime import datetime
+from urllib.parse import quote
 
 import frappe
-from frappe import _
-from frappe.utils import flt, get_datetime, get_user_display_id, now_datetime, time_diff_in_seconds
+from frappe import _, _lt
+from frappe.utils import (
+	convert_utc_to_system_timezone,
+	flt,
+	get_datetime,
+	get_user_display_id,
+	getdate,
+	now_datetime,
+	time_diff_in_seconds,
+	today,
+)
 from frappe.utils.file_manager import save_file
+from frappe.utils.password import get_encryption_key
 from frappe.utils.scheduler import is_scheduler_inactive
 
 from india_payroll import telemetry
-from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
-from india_payroll.india_payroll.tds.sheet_json import (
-	WORKBOOK_24Q,
-	build_sheet_json,
-	workbook_name_for,
+from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient
+from india_payroll.india_payroll.tds.statement import (
+	build_statement,
+	challan_payment_mismatches,
+	missing_details,
 )
-from india_payroll.india_payroll.tds.validators import (
-	form_code,
-	normalize_financial_year,
-	normalize_tax_year,
-)
+from india_payroll.india_payroll.tds.validators import form_code, normalize_tax_year, uses_new_act
 
 RECONCILIATION_TOLERANCE = 10.0  # rupees
 
 # A job that never reaches a terminal status is failed rather than polled forever.
 MAX_JOB_AGE_MINUTES = 180
 
-# "created" means Sandbox is still waiting for the payload upload, which this
+# "waiting" means the FVU needs a newer version to read the CSI file. The API runs the
+# job again by itself once it has that version, and gives up after 24 hours.
+MAX_WAITING_MINUTES = 25 * 60
+
+# "created" means the API is still waiting for the payload upload, which this
 # integration performs immediately after creating the job. Staying there means the
-# upload did not register, and Sandbox offers no way to re-trigger it.
+# upload did not register.
 MAX_CREATED_MINUTES = 20
 
 STEP_SPECS = {
@@ -53,68 +66,69 @@ STEP_SPECS = {
 		"label": "Validate",
 		"in_progress": "Validating",
 		"done": "Validated",
-		"endpoint": "tds/analytics/potential-notices",
-		"entity": "in.co.sandbox.tds.analytics.potential_notice.request",
-		"period": "financial_year",
-		"failure_urls": ("validation_report_url", "validation_report_file_url"),
+		"path": "defaults-check/jobs",
 	},
 	"generate_txt": {
 		"label": "Generate TXT",
 		"in_progress": "Generating TXT",
 		"done": "TXT Generated",
-		"endpoint": "tds/reports/txt",
-		"entity": "in.co.sandbox.tds.reports.request",
-		"period": "tax_year",
-		"failure_urls": ("validation_report_url", "validation_report_file_url"),
+		"path": "txt/jobs",
 	},
 	"generate_fvu": {
 		"label": "Generate FVU",
 		"in_progress": "Generating FVU",
 		"done": "FVU Generated",
-		"endpoint": "tds/compliance/fvu/generate",
-		"entity": "in.co.sandbox.tds.compliance.fvu.generate.request",
-		"period": "tax_year",
-		"failure_urls": ("validation_report_file_url", "validation_report_url"),
+		"path": "fvu/jobs",
 	},
 	"e_file": {
 		"label": "E-File",
 		"in_progress": "Filing",
 		"done": "Filed",
-		"endpoint": "tds/compliance/e-file",
-		"entity": "in.co.sandbox.tds.compliance.e-file.request",
-		"period": "tax_year",
-		"failure_urls": (),
+		"path": "efile/jobs",
 	},
 }
 
 LABEL_TO_STEP = {spec["label"]: step for step, spec in STEP_SPECS.items()}
 IN_PROGRESS_STATUSES = [spec["in_progress"] for spec in STEP_SPECS.values()]
 
-PENDING_STATUSES = frozenset({"created", "queued", "in_progress", "processing", "pending"})
-SUCCESS_STATUSES = frozenset({"succeeded", "completed", "success"})
-FAILURE_STATUSES = frozenset({"failed", "error", "rejected", "cancelled", "expired", "timed_out"})
+SUCCEEDED = "succeeded"
+FAILED = "failed"
 
-# Local outcomes that close a filing-log row without Sandbox reaching a verdict.
-LOCAL_CLOSED_STATUSES = frozenset({"skipped", "abandoned"})
+# The portal did not answer the submit, so the statement may or may not be filed.
+UNCONFIRMED = "unconfirmed"
 
-TERMINAL_ACTION_STATUSES = SUCCESS_STATUSES | FAILURE_STATUSES | LOCAL_CLOSED_STATUSES
+# The API's error code for a job it does not have.
+JOB_UNKNOWN = "not_found"
 
-# Set when the deductor deliberately bypasses Sandbox's potential-notice check.
+# Local outcomes that close a filing-log row without the API reaching a verdict.
+LOCAL_CLOSED_STATUSES = frozenset({"skipped", "abandoned", "timed_out", "cancelled", UNCONFIRMED})
+
+TERMINAL_ACTION_STATUSES = LOCAL_CLOSED_STATUSES | {SUCCEEDED, FAILED}
+
+# Set when the deductor deliberately bypasses the potential-notice check.
 SKIPPED_STATUS = "Validation Skipped"
 
 # Filing statuses from which the TXT can be generated.
 TXT_READY_STATUSES = ("Validated", SKIPPED_STATUS, "TXT Generated", "FVU Generated")
 
 
-def endpoint_for(step: str) -> str:
-	return frappe.conf.get(f"sandbox_tds_{step}_endpoint") or STEP_SPECS[step]["endpoint"]
+def unsupported_reason(doc) -> str | None:
+	"""Why this return cannot be filed from here yet, or None."""
+	if not uses_new_act(doc.financial_year):
+		return _("Returns for periods before 1 April 2026 (Form 24Q) are not supported.")
+	if doc.quarter == "Q4":
+		return _("Q4 returns are not supported yet.")
+	if doc.return_type == "Revised":
+		return _("Revised returns are not supported yet.")
+	return None
 
 
-def _data(resp: object) -> dict:
-	if not isinstance(resp, dict):
-		return {}
-	data = resp.get("data")
-	return data if isinstance(data, dict) else resp
+def check_supported(doc) -> None:
+	if reason := unsupported_reason(doc):
+		frappe.throw(
+			_("{0} File this return outside India Payroll for now.").format(reason),
+			title=_("Not Supported Yet"),
+		)
 
 
 # ------------------------------------------------------------------ enqueue
@@ -122,6 +136,7 @@ def enqueue_step(docname: str, step: str) -> str | None:
 	"""Validate preconditions and enqueue a filing step. Returns the RQ job id, if available."""
 	doc = frappe.get_doc("TDS Return", docname)
 	doc.check_permission("write")
+	check_supported(doc)
 	_check_precondition(doc, step)
 
 	# The filing pipeline is driven asynchronously: each step runs as a background job and the
@@ -174,35 +189,24 @@ def _check_precondition(doc, step: str) -> None:
 		if not doc.deductees:
 			frappe.throw(_("Add deductee rows (use 'Fetch from Payroll') before validating."))
 		_check_deductee_pans(doc)
-		_check_deductor_profile(doc, WORKBOOK_24Q)
-		_check_challan_payments(doc, WORKBOOK_24Q)
+		_check_statement(doc)
 		_check_reconciliation(doc)
 	elif step == "generate_txt":
 		if doc.filing_status not in TXT_READY_STATUSES:
 			frappe.throw(
 				_("Validate the return (or explicitly skip validation) before generating the TXT file.")
 			)
-		_check_deductor_profile(doc, workbook_name_for(doc))
-		_check_challan_payments(doc, workbook_name_for(doc))
+		_check_statement(doc)
 	elif step == "generate_fvu":
 		if not doc.txt_file:
 			frappe.throw(_("Generate the TXT file before generating the FVU."))
-		if not doc.csi_file:
+		if not doc.csi_file and doc.total_tax_deposited:
 			# The CSI download is OTP-verified, so it cannot be fetched from inside
 			# the background job — it is obtained from the return beforehand.
 			frappe.throw(
 				_(
 					"Attach the CSI file before generating the FVU. Use 'Fetch CSI' to download it "
-					"with a TRACES OTP, or attach a CSI downloaded from the TIN OLTAS "
-					"'Challan Status Inquiry' page to the CSI File field."
-				)
-			)
-		if doc.return_type == "Revised" and not doc.conso_file:
-			frappe.throw(
-				_(
-					"Attach the consolidated file of the filed statement before generating the FVU of "
-					"a correction return. Request it on TRACES, download it once it is ready, and "
-					"attach it to the Consolidated File field."
+					"with an OTP."
 				)
 			)
 	elif step == "e_file":
@@ -211,18 +215,17 @@ def _check_precondition(doc, step: str) -> None:
 
 
 def skip_validation(docname: str, reason: str) -> None:
-	"""Bypass Sandbox's potential-notice check and move straight to TXT generation.
+	"""Bypass the potential-notice check and move straight to TXT generation.
 
-	Sandbox's analytics endpoint has no representation for the Income-tax Act 2025
-	forms, so a new-Act return can create a job there that never completes. This is
-	the deliberate, recorded escape hatch — it skips Sandbox's advisory check only,
-	never the local pre-flight gates, and every use is stamped into the filing log.
+	The deliberate, recorded escape hatch: it skips the advisory check only, never the
+	local pre-flight gates, and every use is stamped into the filing log.
 	"""
 	doc = frappe.get_doc("TDS Return", docname)
 	doc.check_permission("write")
 
 	if doc.docstatus != 0:
 		frappe.throw(_("This return has already been submitted."))
+	check_supported(doc)
 
 	reason = (reason or "").strip()
 	if not reason:
@@ -236,7 +239,7 @@ def skip_validation(docname: str, reason: str) -> None:
 			)
 		)
 
-	# Skipping Sandbox's check must not skip ours.
+	# Skipping the API's check must not skip ours.
 	_check_deductee_pans(doc)
 	_check_reconciliation(doc)
 
@@ -254,7 +257,7 @@ def skip_validation(docname: str, reason: str) -> None:
 
 
 def _check_deductee_pans(doc) -> None:
-	"""Reject malformed deductee PANs locally rather than as an opaque Sandbox report."""
+	"""Reject malformed deductee PANs locally rather than in an FVU report."""
 	from india_payroll.india_payroll.tds.validators import is_valid_deductee_pan
 
 	bad = [
@@ -272,28 +275,16 @@ def _check_deductee_pans(doc) -> None:
 		)
 
 
-def _check_challan_payments(doc, workbook: str) -> None:
-	"""Sandbox reports this as a bare "Challan-payment mismatch"; name the actual gap."""
-	from india_payroll.india_payroll.tds.sheet_json import challan_payment_mismatches
+def _check_statement(doc) -> None:
+	"""Everything the API or the FVU would refuse the statement for, before a job is spent on it."""
+	if missing := missing_details(doc):
+		frappe.throw(_("Form 138 needs these details:") + "<br>" + "<br>".join(missing))
 
-	problems = challan_payment_mismatches(doc, workbook)
-	if problems:
+	if problems := challan_payment_mismatches(doc):
 		frappe.throw(
 			_("The challans and the deduction rows do not reconcile:") + "<br>" + "<br>".join(problems)
 		)
-
-
-def _check_deductor_profile(doc, workbook: str) -> None:
-	"""The payer sheet has non-nullable columns; a gap there reads as "TAN mismatch"."""
-	from india_payroll.india_payroll.tds.sheet_json import missing_payer_fields
-
-	missing = missing_payer_fields(doc, workbook)
-	if missing:
-		frappe.throw(
-			_("Sandbox needs these deductor details before the return can be filed:")
-			+ "<br>"
-			+ "<br>".join(missing)
-		)
+	build_statement(doc)
 
 
 def _check_reconciliation(doc) -> None:
@@ -312,7 +303,7 @@ def _check_reconciliation(doc) -> None:
 
 def run_step(docname: str, step: str) -> None:
 	doc = frappe.get_doc("TDS Return", docname)
-	client = SandboxTDSClient()
+	client = TDSClient()
 	label = STEP_SPECS[step]["label"]
 	try:
 		_submit_step(doc, client, step)
@@ -330,107 +321,87 @@ def run_step(docname: str, step: str) -> None:
 		raise
 
 
-def _identity(doc, step: str) -> dict:
-	spec = STEP_SPECS[step]
-	body = {
-		"@entity": spec["entity"],
+def statement_fields(doc) -> dict:
+	"""The fields that name a statement in every job request."""
+	return {
 		"tan": doc.tan,
-		"quarter": doc.quarter,
 		"form": form_code(doc.form_type, doc.financial_year),
+		"quarter": doc.quarter,
+		"tax_year": normalize_tax_year(doc.financial_year),
 	}
-	if spec["period"] == "tax_year":
-		body["tax_year"] = normalize_tax_year(doc.financial_year)
-	else:
-		body["financial_year"] = normalize_financial_year(doc.financial_year)
-		body["form"] = doc.form_type
-	return body
+
+
+def idempotency_key(doc, step: str) -> str:
+	"""A repeat of a create call whose answer was lost gets the same job, not a second one.
+
+	Sites share an API key, and a key someone can work out would give them the job, so it
+	is made with a secret of this site. `creation` tells apart returns that reused a name.
+	"""
+	label = STEP_SPECS[step]["label"]
+	attempt = sum(action.request_type == label for action in doc.filing_actions) + 1
+	message = f"{doc.name}:{doc.creation}:{step}:{attempt}"
+	return hmac.new(get_encryption_key().encode(), message.encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def _request_body(doc, step: str) -> dict:
-	body = _identity(doc, step)
-	if step == "generate_txt" and doc.return_type == "Revised" and doc.previous_receipt_number:
-		body["previous_receipt_number"] = doc.previous_receipt_number
+	from india_payroll.india_payroll.tds.data_assembly import get_quarter_date_range
+
+	body = {**statement_fields(doc), "idempotency_key": idempotency_key(doc, step)}
 	if step == "generate_fvu":
-		body["filing_type"] = "correction" if doc.return_type == "Revised" else "regular"
+		body["filing_type"] = "regular"
+	if step == "validate":
+		# Interest is worked out up to today, which must not be before the quarter's end.
+		quarter_end = get_quarter_date_range(doc.financial_year, doc.quarter)[1]
+		if quarter_end > getdate(today()):
+			body["as_of"] = str(quarter_end)
 	return body
 
 
-def _upload_payloads(doc, client: SandboxTDSClient, step: str) -> dict:
-	"""Return {response_field: (bytes, content_type)} to PUT to the job's presigned URLs.
+def _upload_payloads(doc, step: str) -> dict:
+	"""{upload name: bytes} to PUT to the job's signed URLs.
 
 	Built before the job is created so a payload error does not orphan a job.
 	"""
-	if step in ("validate", "generate_txt"):
-		# The two endpoints consume different workbooks: analytics is still on the
-		# Income-tax Act 1961 vocabulary (form24q), reports moved to form138.
-		workbook = WORKBOOK_24Q if step == "validate" else workbook_name_for(doc)
-		sheet = json.dumps(build_sheet_json(doc, workbook), default=str).encode()
-		return {"json_url": (sheet, "application/json")}
-
 	if step == "generate_fvu":
-		payloads = {
-			"txt_file_upload_url": (_read_attachment(doc.txt_file), "text/plain"),
-			"csi_file_upload_url": (_read_attachment(doc.csi_file), "application/octet-stream"),
-		}
-		if doc.return_type == "Revised":
-			payloads["conso_file_upload_url"] = (
-				_read_attachment(doc.conso_file),
-				"application/octet-stream",
-			)
+		payloads = {"txt": _read_attachment(doc.txt_file)}
+		if doc.csi_file:
+			payloads["csi"] = _read_attachment(doc.csi_file)
 		return payloads
 
-	if step == "e_file":
-		return {"fvu_upload_file_url": (_read_attachment(doc.fvu_file), "application/zip")}
-
-	return {}
+	return {"json": json.dumps(build_statement(doc, for_check=step == "validate")).encode()}
 
 
-def _submit_step(doc, client: SandboxTDSClient, step: str) -> None:
+def _submit_step(doc, client: TDSClient, step: str) -> None:
 	spec = STEP_SPECS[step]
-	payloads = _upload_payloads(doc, client, step)
+	log = {"reference_doctype": doc.doctype, "reference_name": doc.name}
+	payloads = _upload_payloads(doc, step)
+	if "json" in payloads:
+		_attach(doc, "sheet_json_file", "statement.json", payloads["json"])
 
-	if step in ("validate", "generate_txt"):
-		_attach(doc, "sheet_json_file", "sheet.json", payloads["json_url"][0])
-
-	resp = client.request(
-		"POST",
-		endpoint_for(step),
-		json_body=_request_body(doc, step),
-		reference_doctype="TDS Return",
-		reference_name=doc.name,
-	)
-	data = _data(resp)
-
-	job_id = data.get("job_id")
-	if not job_id:
-		frappe.throw(_("Sandbox did not return a job id for {0}.").format(spec["label"]))
-
-	# The presigned PUT is what triggers processing — a job whose payload is never
-	# uploaded stays in "created" forever, so a missing URL must fail loudly.
-	for field, (content, content_type) in payloads.items():
-		url = data.get(field)
-		if not url:
-			frappe.throw(
-				_("Sandbox did not return the upload URL '{0}' for {1}. It returned: {2}").format(
-					field, spec["label"], ", ".join(sorted(data.keys())) or _("nothing")
-				)
-			)
-		client.upload_to_presigned_url(
-			url,
-			content,
-			content_type,
-			reference_doctype="TDS Return",
-			reference_name=doc.name,
+	job = client.request("POST", spec["path"], _request_body(doc, step), **log)
+	urls = job.get("upload_urls") or {}
+	if not payloads.keys() <= urls.keys():
+		# Only a job that is past its upload has none: this is not the job just asked for.
+		frappe.throw(
+			_("The API answered with a job that takes no files. Run {0} again.").format(spec["label"])
 		)
+	for name, content in payloads.items():
+		client.upload(urls[name], content, **log)
 
 	doc.reload()
-	doc.add_action(spec["label"], "created", job_id=job_id, save=False)
-	doc.set_status(spec["in_progress"], save=False)
+	start_job(doc, step, job)
+
+
+def start_job(doc, step: str, job: dict) -> None:
+	# Open whatever its status: a repeated create can answer with a job that has ended,
+	# and only an open job is read and applied to the return.
+	doc.add_action(STEP_SPECS[step]["label"], "created", job_id=job["job_id"], save=False)
+	doc.set_status(STEP_SPECS[step]["in_progress"], save=False)
 	doc.save(ignore_permissions=True)
 
 
 def poll_open_jobs() -> None:
-	"""Scheduled: advance every TDS Return that has an open Sandbox job."""
+	"""Scheduled: advance every TDS Return that has an open job."""
 	names = frappe.get_all(
 		"TDS Return",
 		filters={"docstatus": 0, "filing_status": ["in", IN_PROGRESS_STATUSES]},
@@ -445,137 +416,129 @@ def poll_open_jobs() -> None:
 			frappe.log_error(title=f"TDS poll failed for {name}")
 
 
-def poll_return(docname: str) -> None:
+def poll_return(docname: str) -> dict | None:
+	"""Read the return's open job and apply its state. Returns the job, or None without one."""
 	doc = frappe.get_doc("TDS Return", docname)
+	job = _pollable_job(doc)
+	if not job:
+		return None
+
+	step, client = job["step"], TDSClient()
+	try:
+		data = client.request(
+			"GET",
+			f"{STEP_SPECS[step]['path']}/{quote(job['job_id'], safe='')}",
+			reference_doctype=doc.doctype,
+			reference_name=doc.name,
+		)
+	except TDSAPIError as e:
+		frappe.clear_last_message()
+		if e.code != JOB_UNKNOWN:
+			_give_up_if_old(doc, job, _("no answer"))
+			return None
+		# For example a job that was started before this site moved to this API.
+		error = {"code": JOB_UNKNOWN, "message": _("The API has no record of job {0}.").format(job["job_id"])}
+		data = {"job_id": job["job_id"], "status": FAILED, "error": error}
+	return apply_job(docname, client, data)
+
+
+def _pollable_job(doc) -> dict | None:
 	# Filing log rows are not allow-on-submit, so advancing a job on a submitted return
 	# would fail the save outright. A submitted return is done; leave it alone.
 	if doc.docstatus != 0:
-		return
-
+		return None
 	job = doc.get_open_job()
-	if not job:
-		return
+	step = LABEL_TO_STEP.get(job["request_type"]) if job else None
+	return {**job, "step": step} if step else None
 
-	step = LABEL_TO_STEP.get(job["request_type"])
-	if not step:
-		return
 
-	spec = STEP_SPECS[step]
-	client = SandboxTDSClient()
-	resp = client.request(
-		"GET",
-		endpoint_for(step),
-		params={"job_id": job["job_id"]},
-		reference_doctype="TDS Return",
-		reference_name=doc.name,
-	)
-	data = _data(resp)
-	status = str(data.get("status") or "").lower()
+def apply_job(docname: str, client: TDSClient, data: dict) -> dict:
+	"""Bring the return in line with what the API says about its open job.
 
-	# Sandbox's test host answers every status check with the same sample job.
-	returned_job_id = data.get("job_id")
-	if returned_job_id and returned_job_id != job["job_id"]:
-		if client.sandbox_mode:
-			message = _(
-				"Sandbox's test environment does not process jobs. It answered job {0} with a fixed "
-				"sample (job {1}), so no {2} result was produced. The request and the upload went "
-				"through; use live credentials to run {2}."
-			)
-		else:
-			message = _(
-				"Sandbox answered job {0} with a different job ({1}), so its result was not used. "
-				"Run {2} again to create a fresh job."
-			)
-		_stop_job(
-			doc,
-			job["row"],
-			step,
-			"failed",
-			message.format(job["job_id"], returned_job_id, spec["label"]),
-			"sample_response",
-		)
-		return
+	The poller and the e-filing dialog can both get here with the same job, so the return
+	is locked, and a job the other one has already closed is left alone.
+	"""
+	doc = frappe.get_doc("TDS Return", docname, for_update=True)
+	job = _pollable_job(doc)
+	if not job or job["job_id"] != data["job_id"]:
+		return data
 
-	if status in FAILURE_STATUSES:
-		_update_action(doc, job["row"], status)
-		_fail(doc, client, step, data)
-		telemetry.on_filing_step_finished(doc, step, "failed")
-		return
-
-	if status in SUCCESS_STATUSES:
-		frappe.db.savepoint("tds_job_result")
-		try:
-			_HANDLE_RESULT[step](doc, client, data)
-		except Exception as e:
-			# Left open, the poller would retry and fail the same way every five minutes.
-			frappe.db.rollback(save_point="tds_job_result")
-			frappe.log_error(title=f"TDS {spec['label']} result failed for {doc.name}")
-			doc.reload()
-			_stop_job(
-				doc,
-				job["row"],
-				step,
-				"failed",
-				_(
-					"Sandbox finished job {0}, but its result could not be saved: {1} Run {2} again "
-					"to create a fresh job."
-				).format(job["job_id"], re.sub(r"\?\S*", "", str(e))[:300], spec["label"]),
-				"result_failed",
-			)
-			return
-
-		_update_action(doc, job["row"], "succeeded")
-		doc.set_status(spec["done"], save=False)
+	status = data["status"]
+	if status == FAILED:
+		_fail(doc, client, job, data)
+	elif status == SUCCEEDED:
+		_succeed(doc, client, job, data)
+	elif not _give_up_if_old(doc, job, status):
+		_update_action(doc, job["row"], status, (data.get("error") or {}).get("message"))
 		doc.save(ignore_permissions=True)
-		telemetry.on_filing_step_finished(doc, step, "succeeded")
-		return
+	return data
 
-	# Still running, or a status this integration does not recognise. Either way the job is
-	# not terminal, so keep polling — but give up once it is clearly never going to finish.
-	age = _job_age_seconds(doc, job["row"])
 
-	# "created" means Sandbox is still waiting for the payload. The upload happens
-	# seconds after the job is created, so a job still sitting at "created" minutes
-	# later means the PUT never registered. Sandbox has no re-trigger mechanism, so
-	# the only remedy is a fresh job — fail early rather than burn the full timeout.
-	if status == "created" and age and age > MAX_CREATED_MINUTES * 60:
-		_stop_job(
-			doc,
-			job["row"],
-			step,
-			"failed",
-			_(
-				"Sandbox job {0} is still awaiting its payload after {1} minutes, so the upload did not "
-				"register. Check the PUT row in Integration Request for the storage response, then run "
-				"{2} again to create a fresh job (presigned URLs cannot be reused)."
-			).format(job["job_id"], MAX_CREATED_MINUTES, spec["label"]),
-			"stalled",
+def _succeed(doc, client: TDSClient, job: dict, data: dict) -> None:
+	step, spec = job["step"], STEP_SPECS[job["step"]]
+	frappe.db.savepoint("tds_job_result")
+	try:
+		_HANDLE_RESULT[step](doc, client, data)
+	except Exception as e:
+		frappe.db.rollback(save_point="tds_job_result")
+		doc.reload()
+		if isinstance(e, TDSAPIError) and e.temporary:
+			# The next read of the job gives a fresh download URL.
+			_give_up_if_old(doc, job, _("result not downloaded"))
+			return
+		# Left open, the poller would retry and fail the same way every five minutes.
+		frappe.log_error(title=f"TDS {spec['label']} result failed for {doc.name}")
+		message = _("Job {0} finished, but its result could not be saved: {1}").format(
+			job["job_id"], str(e)[:300]
 		)
+		_stop_unfinished_job(doc, job, FAILED, message, "failed")
 		return
 
-	if age and age > MAX_JOB_AGE_MINUTES * 60:
-		_stop_job(
-			doc,
-			job["row"],
-			step,
-			"timed_out",
-			_("Sandbox job {0} did not complete within {1} minutes (last status: {2}).").format(
-				job["job_id"], MAX_JOB_AGE_MINUTES, status or _("unknown")
-			),
-			"timed_out",
-		)
-		return
-
-	_update_action(doc, job["row"], status or "polled")
+	_update_action(doc, job["row"], SUCCEEDED)
+	doc.set_status(spec["done"], save=False)
 	doc.save(ignore_permissions=True)
+	telemetry.on_filing_step_finished(doc, step, "succeeded")
 
 
-def _stop_job(doc, row_name: str, step: str, action_status: str, message: str, outcome: str) -> None:
-	_update_action(doc, row_name, action_status)
+def _give_up_if_old(doc, job: dict, status: str) -> bool:
+	"""Close a job that is clearly never going to finish."""
+	age = _job_age_seconds(doc, job["row"]) or 0
+	label = STEP_SPECS[job["step"]]["label"]
+
+	if status == "created" and age > MAX_CREATED_MINUTES * 60:
+		message = _(
+			"Job {0} is still waiting for its files after {1} minutes, so the upload did not register. "
+			"Check the PUT row in Integration Request for the storage response, then run {2} again."
+		).format(job["job_id"], MAX_CREATED_MINUTES, label)
+		_stop_job(doc, job, FAILED, message, "stalled")
+		return True
+
+	limit = MAX_WAITING_MINUTES if status == "waiting" else MAX_JOB_AGE_MINUTES
+	if age > limit * 60:
+		message = _("Job {0} did not complete within {1} minutes (last status: {2}).").format(
+			job["job_id"], limit, status
+		)
+		_stop_unfinished_job(doc, job, "timed_out", message, "timed_out")
+		return True
+	return False
+
+
+def _stop_unfinished_job(doc, job: dict, row_status: str, message: str, outcome: str) -> None:
+	"""Close a job whose end is not known here. An e-filing may have gone through."""
+	if job["step"] == "e_file":
+		row_status = UNCONFIRMED
+		advice = _("The return may be filed: check the filed forms on the e-filing portal.")
+	else:
+		advice = _("Run {0} again.").format(STEP_SPECS[job["step"]]["label"])
+	_stop_job(doc, job, row_status, f"{message} {advice}", outcome)
+
+
+def _stop_job(doc, job: dict, row_status: str, message: str, outcome: str) -> None:
+	_update_action(doc, job["row"], row_status)
 	doc.set_status("Failed", save=False)
-	doc.add_action(STEP_SPECS[step]["label"], "Failed", message=message[:500], save=False)
+	doc.add_action(STEP_SPECS[job["step"]]["label"], "Failed", message=message[:500], save=False)
 	doc.save(ignore_permissions=True)
-	telemetry.on_filing_step_finished(doc, step, outcome)
+	telemetry.on_filing_step_finished(doc, job["step"], outcome)
 
 
 def _job_age_seconds(doc, row_name: str) -> float | None:
@@ -585,84 +548,101 @@ def _job_age_seconds(doc, row_name: str) -> float | None:
 	return None
 
 
-def _update_action(doc, row_name: str, status: str) -> None:
+def _update_action(doc, row_name: str, status: str, message: str | None = None) -> None:
 	for action in doc.filing_actions:
 		if action.name == row_name:
 			action.status = status
+			if message:
+				action.message = message[:500]
 			break
 
 
-def _local_diagnosis(doc, step: str, message: str) -> str:
-	"""Expand a terse Sandbox rejection using the data we hold locally.
+def _fail(doc, client: TDSClient, job: dict, data: dict) -> None:
+	"""Record a failed job, attaching whatever report the API produced."""
+	from india_payroll.india_payroll.tds.efile import close_cancelled_efile
 
-	Messages like "Challan-payment mismatch" name the check but not the figures,
-	so the same reconciliation the pre-flight runs is replayed and appended.
-	"""
-	if step not in ("validate", "generate_txt") or "mismatch" not in message.lower():
-		return ""
+	step, error = job["step"], data.get("error") or {}
+	message = str(error.get("message") or _("Filing step failed."))
+	if error.get("code") in (JOB_UNKNOWN, "submit_unconfirmed"):
+		_stop_unfinished_job(doc, job, FAILED, message, "failed")
+		return
+	if error.get("code") == "cancelled":
+		close_cancelled_efile(doc, job)
+		return
 
-	from india_payroll.india_payroll.tds.sheet_json import challan_payment_mismatches
-
-	try:
-		workbook = WORKBOOK_24Q if step == "validate" else workbook_name_for(doc)
-		problems = challan_payment_mismatches(doc, workbook)
-	except Exception:
-		frappe.log_error(title=f"TDS mismatch diagnosis failed for {doc.name}")
-		return ""
-
-	return (" " + " ".join(problems)) if problems else ""
-
-
-def _fail(doc, client: SandboxTDSClient, step: str, data: dict) -> None:
-	"""Record a failed job, attaching whatever report Sandbox produced."""
-	spec = STEP_SPECS[step]
-	message = _first_message(data)
-	message += _local_diagnosis(doc, step, message)
-	report_url = next((data[key] for key in spec["failure_urls"] if data.get(key)), None)
-
-	if report_url:
-		filename, content = _save_report(doc, client, report_url, f"{doc.name}-{step}-report")
-		if filename:
-			message = _("{0} See the attached validation report: {1}").format(message, filename)
+	if url := data.get("output_url"):
+		filename, content = _save_report(doc, client, url, f"{doc.name}-{step}-report")
+		if problems := _report_problems(content):
+			message = f"{message} {' '.join(problems)}"
 			if step == "validate":
-				doc.validation_issues = _issues_json(content, filename)
+				doc.validation_issues = _issues(problems)
+		if filename:
+			# In front, so that a long list of problems cannot cut it off.
+			message = _("See the attached report {0}. {1}").format(filename, message)
 
-	doc.set_status("Failed", save=False)
-	doc.add_action(spec["label"], "Failed", message=message[:500], save=False)
-	doc.save(ignore_permissions=True)
+	_stop_job(doc, job, FAILED, message, "failed")
 
 
 # ------------------------------------------------------------------ results
-def _result_validate(doc, client: SandboxTDSClient, data: dict) -> None:
-	"""Store the potential-notice report. Sandbox returns a URL, not inline issues."""
-	url = data.get("potential_notice_report_url") or data.get("potential_notice_report_file_url")
-	if not url:
-		doc.validation_issues = json.dumps(
-			[{"message": _("Sandbox reported no potential notices.")}], indent=2
-		)
-		return
-
-	filename, content = _save_report(doc, client, url, f"{doc.name}-potential-notices")
-	doc.validation_issues = _issues_json(content, filename)
+def _result_validate(doc, client: TDSClient, data: dict) -> None:
+	"""Store the potential-notice report, and show what it found on the return."""
+	content = client.fetch_file(data["output_url"])
+	save_file(f"{doc.name}-potential-notices.json", content, doc.doctype, doc.name, is_private=1)
+	statement = json.loads(_read_attachment(doc.sheet_json_file))
+	doc.validation_issues = _issues(
+		notice_messages(json.loads(content), statement) or [_("No potential notices found.")]
+	)
 
 
-def _result_txt(doc, client: SandboxTDSClient, data: dict) -> None:
-	_attach(doc, "txt_file", f"{doc.name}.txt", _download_result(client, data, "txt"))
+NOTICE_KINDS = {
+	"late_payment": _lt("Interest: tax was deposited late"),
+	"late_deduction": _lt("Interest: tax was deducted late"),
+	"rate": _lt("Tax was deducted at a lower rate"),
+	"pan_higher_rate": _lt("The PAN is not operative, so a higher rate applies"),
+	"deducted_not_deposited": _lt("Tax was deducted but not deposited"),
+	"insufficient_balance": _lt("The challan has too little balance"),
+	"short_payment_interest": _lt("Interest on tax that was not deposited"),
+	"short_deduction_interest": _lt("Interest on tax that was not deducted"),
+	"late_filing_fee": _lt("Late filing fee"),
+}
+ENTRY_PATH = re.compile(r"challans\[(\d+)\](?:\.entries\[(\d+)\])?")
+
+
+def notice_messages(report: dict, statement: dict) -> list[str]:
+	"""One line for each notice, naming the employee or challan its path points at."""
+	messages = []
+	for line in report.get("lines") or []:
+		text = f"{NOTICE_KINDS.get(line['kind'], line['kind'])}: {flt(line['amount'], 2)}"
+		if match := ENTRY_PATH.search(line.get("path") or ""):
+			challan = statement["challans"][int(match[1])]
+			text += " " + _("(challan {0})").format(challan.get("challan_serial_number") or _("nil"))
+			if match[2]:
+				entry = challan["entries"][int(match[2])]
+				text = f"{entry.get('name')}, {entry.get('date_of_payment')}: {text}"
+		messages.append(text)
+	if messages:
+		total = (report.get("summary") or {}).get("total")
+		messages.insert(0, _("Potential notices add up to {0} after rounding.").format(total))
+	return messages
+
+
+def _result_txt(doc, client: TDSClient, data: dict) -> None:
+	_attach(doc, "txt_file", f"{doc.name}.txt", client.fetch_file(data["output_url"]))
 	# The FVU and Form 27A are derived from this TXT, so they are now stale. The CSI
-	# is not — it comes from OLTAS, is independent of the TXT, and re-obtaining it
-	# means going through the TRACES OTP again.
+	# is not — it comes from the bank's records, is independent of the TXT, and
+	# re-obtaining it means going through the OTP again.
 	for stale in ("fvu_file", "form_27a"):
 		if doc.get(stale):
 			doc.db_set(stale, None)
 
 
-def _result_fvu(doc, client: SandboxTDSClient, data: dict) -> None:
-	"""Sandbox returns a zip of the FVU plus Form 27A.
+def _result_fvu(doc, client: TDSClient, data: dict) -> None:
+	"""The result is a zip of the FVU, Form 27A and the FVU's own reports.
 
-	The zip is stored verbatim so e-filing uploads exactly what Sandbox produced;
-	Form 27A is also extracted so it can be previewed and printed on its own.
+	The zip is stored verbatim; Form 27A is also extracted so it can be previewed and
+	printed on its own.
 	"""
-	content = _download_result(client, data, "fvu")
+	content = client.fetch_file(data["output_url"])
 	_attach(doc, "fvu_file", f"{doc.name}-fvu.zip", content)
 
 	form_27a = _extract_from_zip(content, ".pdf")
@@ -670,26 +650,15 @@ def _result_fvu(doc, client: SandboxTDSClient, data: dict) -> None:
 		_attach(doc, "form_27a", f"{doc.name}-27A.pdf", form_27a)
 
 
-def _result_efile(doc, client: SandboxTDSClient, data: dict) -> None:
-	"""Sandbox's receipt_number is the 15-digit token number; the receipt number is only on the PDF."""
-	token = data.get("receipt_number") or data.get("token_number")
-	doc.token_number = str(token) if token is not None else None
-	doc.filing_date = now_datetime()
+def _result_efile(doc, client: TDSClient, data: dict) -> None:
+	"""The portal's acknowledgement number is the statement's 15-digit token number."""
+	doc.token_number = data["acknowledgement_number"]
+	doc.filing_date = system_datetime(data["filed_at"])
 
-	url = data.get("receipt_file_url")
-	if not url:
-		return
-	try:
-		content = client.fetch_file(url)
-	except Exception:
-		frappe.log_error(title=f"TDS receipt download failed for {doc.name}")
-		return
 
-	doc.acknowledgement_number = receipt_number_from_pdf(content, doc.token_number)
-	try:
-		_attach(doc, "receipt_file", f"{doc.name}-receipt{_extension_for(url)}", content)
-	except Exception:
-		frappe.log_error(title=f"TDS receipt attach failed for {doc.name}")
+def system_datetime(value: str):
+	"""The API's UTC time on this site's clock, without a zone, as Datetime fields store it."""
+	return convert_utc_to_system_timezone(datetime.fromisoformat(value)).replace(tzinfo=None)
 
 
 RECEIPT_NUMBER = re.compile(r"^[A-Z0-9]{8}$")
@@ -721,31 +690,9 @@ _HANDLE_RESULT = {
 }
 
 
-RESULT_URL_KEYS = {
-	"txt": ("txt_url", "txt_file_url"),
-	"fvu": ("fvu_zip_file_url", "fvu_file_url", "fvu_url"),
-}
+def _save_report(doc, client: TDSClient, url: str, stem: str) -> tuple[str | None, bytes | None]:
+	"""Download a failed job's report and attach it to the return.
 
-
-def _download_result(client: SandboxTDSClient, data: dict, key: str, required: bool = True) -> bytes | None:
-	"""Return file bytes from a result payload via base64 or a download URL."""
-	b64 = data.get(f"{key}_file_base64") or data.get(f"{key}_base64")
-	if b64:
-		return base64.b64decode(b64)
-
-	for url_key in RESULT_URL_KEYS.get(key, (f"{key}_url", f"{key}_file_url")):
-		if data.get(url_key):
-			return client.fetch_file(data[url_key])
-
-	if required:
-		frappe.throw(_("Sandbox response did not contain the {0} file.").format(key.upper()))
-	return None
-
-
-def _save_report(doc, client: SandboxTDSClient, url: str, stem: str) -> tuple[str | None, bytes | None]:
-	"""Download a Sandbox report and attach it to the return.
-
-	Reports live on S3 for 30 days, so they are copied locally rather than linked.
 	Never raises: a report is diagnostic, and losing it must not mask the result.
 	"""
 	try:
@@ -763,6 +710,20 @@ def _save_report(doc, client: SandboxTDSClient, url: str, stem: str) -> tuple[st
 	return filename, content
 
 
+def _report_problems(content: bytes | None) -> list[str]:
+	"""The messages in errors.json, which is the report itself or is inside the FVU's zip."""
+	content = _extract_from_zip(content or b"", "errors.json") or content
+	try:
+		rows = json.loads(content or b"")
+	except ValueError:
+		return []
+	# `path` says where in the statement JSON; `field` is the FVU's name for the column.
+	return [
+		" ".join(str(row[key]) for key in ("code", "path", "field", "message") if row.get(key))
+		for row in rows
+	]
+
+
 def _extension_for(url: str) -> str:
 	path = url.split("?")[0].rsplit("/", 1)[-1]
 	if "." in path:
@@ -770,34 +731,9 @@ def _extension_for(url: str) -> str:
 	return ".dat"
 
 
-def _issues_json(content: bytes | None, filename: str | None) -> str:
-	"""Normalise a validation/notice report into the list of {message} the form renders."""
-	if content:
-		try:
-			parsed = json.loads(content.decode("utf-8", errors="replace"))
-		except (ValueError, AttributeError):
-			parsed = None
-
-		if isinstance(parsed, dict):
-			for key in ("issues", "potential_notices", "errors", "data"):
-				if isinstance(parsed.get(key), list):
-					parsed = parsed[key]
-					break
-		if isinstance(parsed, list) and parsed:
-			return json.dumps(
-				[item if isinstance(item, dict) else {"message": str(item)} for item in parsed],
-				indent=2,
-				default=str,
-			)
-		if isinstance(parsed, list):
-			return json.dumps([{"message": _("Sandbox reported no potential notices.")}], indent=2)
-
-	message = (
-		_("Sandbox returned a report: {0}. Open it from the attachments.").format(filename)
-		if filename
-		else _("Sandbox returned a report that could not be downloaded.")
-	)
-	return json.dumps([{"message": message}], indent=2)
+def _issues(messages: list[str]) -> str:
+	"""The list of {message} the form renders."""
+	return json.dumps([{"message": message} for message in messages], indent=2)
 
 
 def _extract_from_zip(content: bytes, suffix: str) -> bytes | None:
@@ -818,12 +754,5 @@ def _read_attachment(file_url: str) -> bytes:
 	file_doc = frappe.get_doc("File", {"file_url": file_url})
 	content = file_doc.get_content()
 	# get_content() returns str for text files (e.g. the pipe-delimited TDS .txt); callers
-	# (the presigned upload, zip inspection) need bytes.
+	# (the upload, zip inspection) need bytes.
 	return content.encode() if isinstance(content, str) else content
-
-
-def _first_message(data: dict) -> str:
-	for key in ("message", "error", "detail", "transaction_message"):
-		if data.get(key):
-			return str(data[key])[:500]
-	return _("Filing step failed.")

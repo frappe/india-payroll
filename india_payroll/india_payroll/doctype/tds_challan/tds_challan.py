@@ -99,17 +99,17 @@ class TDSChallan(Document):
 
 	@frappe.whitelist()
 	def check_on_traces(self) -> dict:
+		from india_payroll.india_payroll.tds.api_client import TDSClient
 		from india_payroll.india_payroll.tds.challans import (
 			TracesCredentialsRequired,
 			fetch_challan,
 			traces_values,
 		)
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
 
 		frappe.has_permission(self.doctype, "write", throw=True)
 		try:
 			challan = fetch_challan(
-				SandboxTDSClient(),
+				TDSClient(),
 				self.tan,
 				self.bsr_code,
 				self.challan_serial_no,

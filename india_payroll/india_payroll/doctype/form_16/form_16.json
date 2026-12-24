@@ -147,10 +147,10 @@
    "read_only": 1
   },
   {
+   "description": "Download it from TRACES and attach it here.",
    "fieldname": "part_a_file",
    "fieldtype": "Attach",
-   "label": "Part A PDF",
-   "read_only": 1
+   "label": "Part A PDF"
   },
   {
    "fieldname": "part_b_section",
@@ -176,13 +176,12 @@
   {
    "fieldname": "part_b_file",
    "fieldtype": "Attach",
-   "label": "Part B PDF",
-   "read_only": 1
+   "label": "Part B PDF"
   }
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-06-26 00:00:00.000000",
+ "modified": "2026-12-24 12:00:00.000000",
  "module": "India Payroll",
  "name": "Form 16",
  "naming_rule": "Expression",

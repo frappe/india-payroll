@@ -1,38 +1,127 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and contributors
 # License: GNU General Public License v3. See license.txt
 
+import io
 import json
-import os
 import re
-from typing import ClassVar
+import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 import frappe
+import requests
+from erpnext.setup.doctype.employee.test_employee import make_employee
 from frappe.tests import IntegrationTestCase
-from frappe.utils import getdate
+from frappe.utils import add_to_date, getdate, now_datetime
 
-from india_payroll.boot import set_bootinfo
-from india_payroll.india_payroll.tds import data_assembly, filing, sheet_json
-from india_payroll.india_payroll.tds import settings as tds_settings
-from india_payroll.india_payroll.tds.data_assembly import quarter_range_from_start
-from india_payroll.india_payroll.tds.sandbox_client import (
-	MOCK_RECEIPT_NUMBER,
-	MOCK_TOKEN_NUMBER,
-	SandboxTDSClient,
-	_mock_file_bytes,
-	_mock_response,
-	mask_sensitive,
+from india_payroll.india_payroll.tds import (
+	api_client,
+	challans,
+	csi,
+	data_assembly,
+	efile,
+	filing,
+	mock_api,
+	statement,
 )
+from india_payroll.india_payroll.tds import settings as tds_settings
+from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient, mask_sensitive
+from india_payroll.india_payroll.tds.data_assembly import quarter_range_from_start
 from india_payroll.india_payroll.tds.validators import (
 	form_code,
 	is_valid_deductee_pan,
 	is_valid_pan,
 	is_valid_tan,
-	normalize_financial_year,
 	normalize_tax_year,
 	validate_pan,
 	validate_tan,
 )
+from india_payroll.patches.v1_0 import remove_sandbox_tds_fields
+
+TAN = "MUMW03366G"
+API_KEY = "test-api-key"
+SIGNED_URL = "https://files.example/{0}?Signature=secret-signature"
+
+
+# --------------------------------------------------------------- the API, faked
+def _response(status_code, content=b"", headers=None):
+	response = requests.Response()
+	response.status_code = status_code
+	response._content = content
+	response.headers.update(headers or {})
+	return response
+
+
+def _ok(data, status_code=200):
+	return _response(status_code, json.dumps({"success": True, "data": data, "request_id": "r-1"}).encode())
+
+
+def _refused(status_code, code, message, **headers):
+	error = {"type": "request_error", "code": code, "message": message, "source": "taxrail"}
+	body = {"success": False, "error": error, "request_id": "r-1"}
+	return _response(status_code, json.dumps(body).encode(), headers)
+
+
+def _job(status, **data):
+	return _ok({"job_id": "a" * 32, "status": status, **data})
+
+
+def _created(*uploads):
+	return _ok(
+		{
+			"job_id": "a" * 32,
+			"status": "created",
+			"upload_urls": {name: SIGNED_URL.format(f"upload-{name}") for name in uploads},
+		},
+		201,
+	)
+
+
+class _FakeAPI:
+	"""Stands in for the HTTP session: gives its answers in order, and keeps every call."""
+
+	def __init__(self, *answers, files=None):
+		self.answers = list(answers)
+		self.files = files or {}
+		self.calls = []
+		self.uploads = {}
+
+	def request(self, method, url, headers=None, json=None, timeout=None):
+		self.calls.append(
+			frappe._dict(
+				method=method, path=url.removeprefix(f"{api_client.BASE_URL}/"), headers=headers, body=json
+			)
+		)
+		answer = self.answers.pop(0)
+		if isinstance(answer, Exception):
+			raise answer
+		return answer
+
+	def put(self, url, data=None, timeout=None):
+		self.uploads[url.split("?")[0].rsplit("/", 1)[-1]] = data
+		return _response(200, headers={"ETag": '"abc123"'})
+
+	def get(self, url, timeout=None):
+		name = url.split("?")[0].rsplit("/", 1)[-1]
+		if name not in self.files:
+			response = _response(404)
+			response.url = url
+			return response
+		return _response(200, self.files[name])
+
+
+class _APITestCase(IntegrationTestCase):
+	"""Runs the real client against `_FakeAPI`."""
+
+	def setUp(self):
+		self.enterContext(patch.dict(frappe.conf, {"ic_api_secret": API_KEY}))
+		self.enterContext(self.change_settings("Payroll Settings", {"enable_tds_filing": 1}, commit=False))
+		self.enterContext(patch.object(api_client.time, "sleep"))
+
+	def use_api(self, *answers, files=None):
+		api = _FakeAPI(*answers, files=files)
+		self.enterContext(patch.object(api_client.requests, "Session", return_value=api))
+		return api
 
 
 class TestTDSValidators(IntegrationTestCase):
@@ -52,12 +141,6 @@ class TestTDSValidators(IntegrationTestCase):
 		for bad in ("", None, "ABC12345E", "ABCD1234EE"):
 			self.assertFalse(is_valid_tan(bad))
 		self.assertRaises(frappe.ValidationError, validate_tan, "NOPE")
-
-	def test_normalize_financial_year(self):
-		self.assertEqual(normalize_financial_year("2024-25"), "FY 2024-25")
-		self.assertEqual(normalize_financial_year("2024-2025"), "FY 2024-25")
-		self.assertEqual(normalize_financial_year("FY 2024-25"), "FY 2024-25")
-		self.assertEqual(normalize_financial_year("2099-2100"), "FY 2099-00")
 
 	def test_normalize_tax_year(self):
 		self.assertEqual(normalize_tax_year("2026-27"), "TY 2026-27")
@@ -84,160 +167,189 @@ class TestFormCodes(IntegrationTestCase):
 		self.assertEqual(form_code("27EQ", "2026-27"), "143")
 
 
-class TestJobStatusBuckets(IntegrationTestCase):
-	def test_documented_statuses_are_classified(self):
-		# Sandbox documents exactly these five job states.
-		for status in ("created", "queued", "in_progress"):
-			self.assertIn(status, filing.PENDING_STATUSES)
-		self.assertIn("succeeded", filing.SUCCESS_STATUSES)
-		self.assertIn("failed", filing.FAILURE_STATUSES)
-
-	def test_buckets_are_disjoint(self):
-		self.assertFalse(filing.PENDING_STATUSES & filing.SUCCESS_STATUSES)
-		self.assertFalse(filing.PENDING_STATUSES & filing.FAILURE_STATUSES)
-		self.assertFalse(filing.SUCCESS_STATUSES & filing.FAILURE_STATUSES)
-
-	def test_unknown_status_is_not_treated_as_success(self):
-		self.assertNotIn("something_new", filing.SUCCESS_STATUSES)
-
-
-class TestErrorBodyDetection(IntegrationTestCase):
-	def test_envelope_code_over_200_is_an_error(self):
-		# Sandbox can return HTTP 200 with a 4xx code in the body.
-		self.assertTrue(SandboxTDSClient._is_error_body({"code": 422, "message": "bad"}))
-		self.assertTrue(SandboxTDSClient._is_error_body({"error": "nope"}))
-
-	def test_success_envelope_is_not_an_error(self):
-		self.assertFalse(SandboxTDSClient._is_error_body({"code": 200, "data": {}}))
-		self.assertFalse(SandboxTDSClient._is_error_body({"data": {}}))
-
-
-class TestAwsRejectionDetection(IntegrationTestCase):
-	def test_sigv4_complaint_is_recognised(self):
-		# AWS API Gateway answers an unmatched path by trying to parse the JWT as a
-		# SigV4 signature. It reads as an auth failure but means the path is wrong.
-		body = {
-			"code": 400,
-			"message": (
-				"Authorization header requires 'Credential' parameter. Authorization header "
-				"requires 'Signature' parameter. Authorization header requires 'SignedHeaders' "
-				"parameter. Authorization header requires existence of either a 'X-Amz-Date' or "
-				"a 'Date' header."
-			),
-		}
-		self.assertTrue(SandboxTDSClient._looks_like_aws_rejection(body))
-
-	def test_ordinary_sandbox_error_is_not_mistaken_for_one(self):
-		self.assertFalse(SandboxTDSClient._looks_like_aws_rejection({"code": 400, "message": "TAN mismatch"}))
-		self.assertFalse(SandboxTDSClient._looks_like_aws_rejection({"message": "Unauthorized"}))
-		self.assertFalse(SandboxTDSClient._looks_like_aws_rejection(None))
-
-
-class TestCsiEndpoints(IntegrationTestCase):
-	def test_paths_match_the_api_reference(self):
-		from india_payroll.india_payroll.tds import csi
-
-		self.assertEqual(csi.CSI_OTP_ENDPOINT, "tds/compliance/csi/otp")
-		self.assertEqual(csi.CSI_VERIFY_ENDPOINT, "tds/compliance/csi/otp/verify")
-		self.assertEqual(csi.CSI_OTP_ENTITY, "in.co.sandbox.tds.compliance.deductors.otp.request")
-		self.assertEqual(csi.CSI_VERIFY_ENTITY, "in.co.sandbox.tds.compliance.deductors.csi.request")
-
-	def test_otp_request_body_matches_the_schema(self):
-		from india_payroll.india_payroll.tds import csi
-
-		captured = {}
-
-		class _Client:
-			def request(self, method, endpoint, json_body=None, **kw):
-				captured["method"] = method
-				captured["endpoint"] = endpoint
-				captured["body"] = json_body
-				return {"data": {"reference_id": "FOS005981930273"}}
-
-		ref = csi.request_csi_otp(
-			_Client(), "MUMW03366G", "+91 98765 43210", "2026-04-01", "2026-06-30", "x" * 25
-		)
-		self.assertEqual(ref, "FOS005981930273")
-		self.assertEqual(captured["method"], "POST")
-		self.assertEqual(captured["endpoint"], "tds/compliance/csi/otp")
-		body = captured["body"]
-		self.assertEqual(body["@entity"], csi.CSI_OTP_ENTITY)
-		self.assertEqual(body["mobile_number"], "9876543210", "must be 10 bare digits")
-		self.assertEqual(body["consent"], "Y")
-		self.assertIsInstance(body["from"], int)
-		self.assertIsInstance(body["to"], int)
-
-	def test_short_reason_is_rejected(self):
-		from india_payroll.india_payroll.tds import csi
-
-		self.assertRaises(
-			frappe.ValidationError,
-			csi.request_csi_otp,
-			None,
-			"MUMW03366G",
-			"9876543210",
-			"2026-04-01",
-			"2026-06-30",
-			"too short",
+class TestClient(_APITestCase):
+	def _log(self):
+		return frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": api_client.INTEGRATION_SERVICE}
 		)
 
-	def test_bad_mobile_is_rejected(self):
-		from india_payroll.india_payroll.tds import csi
+	def test_calls_carry_the_site_key_and_return_the_data(self):
+		api = self.use_api(_ok({"challans": []}))
+		self.assertEqual(TDSClient().request("POST", "challans/search", {"tan": TAN}), {"challans": []})
+		self.assertEqual(api.calls[0].headers, {"x-api-key": API_KEY})
+		self.assertEqual((api.calls[0].method, api.calls[0].path), ("POST", "challans/search"))
 
-		self.assertRaises(
-			frappe.ValidationError,
-			csi.request_csi_otp,
-			None,
-			"MUMW03366G",
-			"12345",
-			"2026-04-01",
-			"2026-06-30",
-			"x" * 25,
+	def test_a_refusal_keeps_the_code_and_the_message(self):
+		self.use_api(_refused(422, "portal_refused", "TRACES refused the query."))
+		with self.assertRaisesRegex(TDSAPIError, "TRACES refused the query") as raised:
+			TDSClient().request("POST", "challans/search", {"tan": TAN})
+		self.assertEqual(raised.exception.code, "portal_refused")
+		self.assertFalse(raised.exception.temporary)
+
+	def test_a_wait_is_told_in_minutes(self):
+		self.use_api(_refused(429, "rate_limited", "Too many requests.", **{"Retry-After": "90"}))
+		with self.assertRaisesRegex(TDSAPIError, r"Try again in 2 minute\(s\)"):
+			TDSClient().request("GET", "txt/jobs/1")
+
+	def test_an_answer_that_is_not_json_is_an_error(self):
+		self.use_api(*[_response(502, b"<html>Bad gateway</html>")] * 3)
+		with self.assertRaisesRegex(TDSAPIError, "HTTP 502"):
+			TDSClient().request("GET", "txt/jobs/1")
+
+	def test_only_calls_that_are_safe_to_repeat_are_repeated(self):
+		lost = requests.ConnectionError("connection reset")
+		for method, body in (("GET", None), ("POST", {"idempotency_key": "k"})):
+			api = self.use_api(lost, _response(503), _ok({"job_id": "1"}))
+			self.assertEqual(TDSClient().request(method, "txt/jobs", body), {"job_id": "1"})
+			self.assertEqual(len({json.dumps(call.body) for call in api.calls}), 1)
+
+		api = self.use_api(lost, _ok({}))
+		self.assertRaises(TDSAPIError, TDSClient().request, "POST", "efile/jobs/1/verify", {"code": "1"})
+		self.assertEqual(len(api.calls), 1)
+
+	def test_secrets_do_not_reach_the_log(self):
+		body = {"tan": TAN, "password": "portal-password", "code": "918273", "otp": "564738"}
+		answer = {"output_url": SIGNED_URL.format("out.zip"), "webhook_secret": "whsec-1", "echo": "918273"}
+		self.use_api(_ok(answer))
+		TDSClient().request("POST", "efile/jobs/1/verify", body)
+
+		log = self._log()
+		text = json.dumps([log.data, log.output, log.error, log.url, log.request_description])
+		for secret in ("portal-password", "918273", "564738", "whsec-1", "secret-signature", API_KEY):
+			self.assertNotIn(secret, text)
+		self.assertIn(TAN, text)
+
+	def test_an_error_code_stays_readable_in_the_log(self):
+		self.use_api(_refused(409, "verify_in_progress", "Still running."))
+		self.assertRaises(TDSAPIError, TDSClient().request, "POST", "efile/jobs/1/verify", {"code": "1234"})
+		self.assertIn("verify_in_progress", self._log().error)
+
+	def test_upload_sends_no_key_and_logs_what_storage_said(self):
+		api = self.use_api()
+		with patch.object(api, "put", return_value=_response(200, headers={"ETag": '"e"'})) as put:
+			TDSClient().upload(SIGNED_URL.format("k" * 400), b"{}")
+		self.assertEqual(put.call_args.kwargs.keys(), {"data", "timeout"})
+
+		log = self._log()
+		self.assertEqual(json.loads(log.output)["etag"], '"e"')
+		self.assertNotIn("secret-signature", log.url + log.request_description + log.data)
+
+	def test_a_refused_upload_is_an_error_with_the_reason(self):
+		api = self.use_api()
+		answer = _response(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+		with patch.object(api, "put", return_value=answer):
+			with self.assertRaisesRegex(TDSAPIError, "SignatureDoesNotMatch"):
+				TDSClient().upload(SIGNED_URL.format("upload"), b"{}")
+		self.assertEqual(self._log().status, "Failed")
+
+	def test_a_failed_download_does_not_show_the_signature(self):
+		self.use_api()
+		with self.assertRaises(TDSAPIError) as raised:
+			TDSClient().fetch_file(SIGNED_URL.format("gone.txt"))
+		self.assertIn("404", str(raised.exception))
+		self.assertNotIn("secret-signature", str(raised.exception))
+
+
+class TestSecretMasking(IntegrationTestCase):
+	def test_nested_masking(self):
+		# Secrets nested in sub-dicts and lists must also be masked.
+		masked = mask_sensitive({"data": {"password": "p", "items": [{"otp": "1"}]}, "ok": True})
+		self.assertEqual(masked["data"]["password"], api_client.MASK)
+		self.assertEqual(masked["data"]["items"][0]["otp"], api_client.MASK)
+		self.assertEqual(masked["ok"], True)
+
+	def test_set_is_immutable(self):
+		self.assertIsInstance(api_client.SENSITIVE_KEYS, frozenset)
+		with self.assertRaises(AttributeError):
+			api_client.SENSITIVE_KEYS.add("foo")
+
+
+class TestSettings(IntegrationTestCase):
+	def _enable(self):
+		doc = frappe.get_doc("Payroll Settings")
+		doc._doc_before_save = frappe._dict(enable_tds_filing=0)
+		doc.enable_tds_filing = 1
+		tds_settings.validate_tds_filing_settings(doc)
+
+	def test_filing_can_only_be_enabled_with_a_key(self):
+		with patch.dict(frappe.conf, {"ic_api_secret": None}):
+			with self.assertRaisesRegex(frappe.ValidationError, "ic_api_secret"):
+				self._enable()
+		with patch.dict(frappe.conf, {"ic_api_secret": API_KEY}):
+			self._enable()
+
+	def test_other_settings_can_be_saved_when_the_key_is_gone(self):
+		doc = frappe.get_doc("Payroll Settings")
+		doc._doc_before_save = frappe._dict(enable_tds_filing=1)
+		doc.enable_tds_filing = 1
+		with patch.dict(frappe.conf, {"ic_api_secret": None}):
+			tds_settings.validate_tds_filing_settings(doc)
+
+	def test_client_needs_the_switch_and_the_key(self):
+		self.enterContext(patch.dict(frappe.conf, {"ic_api_secret": API_KEY}))
+		with self.change_settings("Payroll Settings", {"enable_tds_filing": 0}, commit=False):
+			self.assertRaisesRegex(frappe.ValidationError, "not enabled", TDSClient)
+		with self.change_settings("Payroll Settings", {"enable_tds_filing": 1}, commit=False):
+			self.assertEqual(TDSClient().api_key, API_KEY)
+			with patch.dict(frappe.conf, {"ic_api_secret": None}):
+				self.assertRaisesRegex(frappe.ValidationError, "ic_api_secret", TDSClient)
+
+
+class TestRemoveSandboxFields(IntegrationTestCase):
+	def test_fields_and_stored_credentials_are_removed(self):
+		from frappe.utils.password import get_decrypted_password, set_encrypted_password
+
+		settings = remove_sandbox_tds_fields.DOCTYPE
+		frappe.get_doc(
+			{
+				"doctype": "Custom Field",
+				"dt": settings,
+				"fieldname": "tds_api_secret",
+				"label": "Old Secret",
+				"fieldtype": "Password",
+			}
+		).insert()
+		set_encrypted_password(settings, settings, "old-secret", "tds_api_secret")
+		frappe.db.set_single_value(settings, "enable_tds_filing", 1)
+
+		remove_sandbox_tds_fields.execute()
+
+		self.assertFalse(frappe.db.exists("Custom Field", f"{settings}-tds_api_secret"))
+		self.assertIsNone(get_decrypted_password(settings, settings, "tds_api_secret", raise_exception=False))
+		self.assertEqual(frappe.db.get_single_value(settings, "enable_tds_filing"), 1)
+
+
+class TestCsi(_APITestCase):
+	def _request(self, mobile="+91 98765 43210", reason="x" * 25):
+		return csi.request_csi(
+			TDSClient(), TAN, mobile, "TY 2026-27", getdate("2026-07-01"), getdate("2026-10-07"), reason
 		)
 
-	def test_verify_downloads_the_csi_url(self):
-		from india_payroll.india_payroll.tds import csi
+	def test_request_body(self):
+		api = self.use_api(_ok({"request_id": "R1", "status": "otp_sent", "attempts_left": 5}, 201))
+		self.assertEqual(self._request(), "R1")
+		self.assertEqual(api.calls[0].path, "csi/requests")
+		self.assertEqual(
+			api.calls[0].body,
+			{
+				"tan": TAN,
+				"mobile": "9876543210",
+				"tax_year": "TY 2026-27",
+				"from": "2026-07-01",
+				"to": "2026-10-07",
+				"consent": "Y",
+				"reason": "x" * 25,
+			},
+		)
 
-		class _Client:
-			def request(self, method, endpoint, json_body=None, **kw):
-				assert endpoint == "tds/compliance/csi/otp/verify"
-				assert json_body["reference_id"] == "REF-1"
-				return {"data": {"csi_url": "https://s3.example/file.csi"}}
-
-			def fetch_file(self, url):
-				return b"CSI-BYTES"
-
-		self.assertEqual(csi.verify_csi_otp(_Client(), "REF-1", "123456"), b"CSI-BYTES")
-
-	def test_epoch_is_midnight_ist(self):
-		from india_payroll.india_payroll.tds import csi
-
-		self.assertEqual(csi._epoch_ms("2024-08-01"), 1722450600000)
-		self.assertEqual(csi._epoch_ms("2024-10-31"), 1730313000000)
-
-	def test_verify_surfaces_sandbox_message(self):
-		from india_payroll.india_payroll.tds import csi
-
-		class _Client:
-			def request(self, method, endpoint, json_body=None, **kw):
-				return {"code": 200, "data": {"message": "The OTP you have entered is incorrect."}}
-
-		with self.assertRaisesRegex(frappe.ValidationError, "OTP you have entered is incorrect"):
-			csi.verify_csi_otp(_Client(), "REF-1", "000000")
-
-	def test_otp_request_surfaces_sandbox_message(self):
-		from india_payroll.india_payroll.tds import csi
-
-		class _Client:
-			def request(self, method, endpoint, json_body=None, **kw):
-				return {"code": 200, "data": {"message": "Invalid TAN"}}
-
-		with self.assertRaisesRegex(frappe.ValidationError, "Invalid TAN"):
-			csi.request_csi_otp(_Client(), "MUMW03366G", "9876543210", "2026-07-01", "2026-09-30", "x" * 25)
+	def test_short_reason_and_bad_mobile_are_rejected_before_the_call(self):
+		api = self.use_api()
+		self.assertRaises(frappe.ValidationError, self._request, reason="too short")
+		self.assertRaises(frappe.ValidationError, self._request, mobile="12345")
+		self.assertRaises(frappe.ValidationError, self._request, mobile="1234567890")
+		self.assertEqual(api.calls, [])
 
 	def test_no_data_found_is_not_a_csi(self):
-		from india_payroll.india_payroll.tds import csi
-
 		with self.assertRaisesRegex(frappe.ValidationError, "No Data found"):
 			csi.validate_csi_content(b"No Data found", "MUMW03366G")
 		self.assertRaises(frappe.ValidationError, csi.validate_csi_content, b"", "MUMW03366G")
@@ -246,13 +358,9 @@ class TestCsiEndpoints(IntegrationTestCase):
 		)
 
 	def test_real_csi_header_is_accepted(self):
-		from india_payroll.india_payroll.tds import csi
-
 		csi.validate_csi_content(b"8^MUMW03366G^FRAPPE TECHNOLOGIES^9.5^2.191^1.2^1\nae77f2\n", "MUMW03366G")
 
 	def test_csi_range_covers_deposits_after_quarter_end(self):
-		from india_payroll.india_payroll.tds import csi
-
 		challans = [frappe._dict(challan_date=d) for d in ("2026-08-07", "2026-09-07", "2026-10-07")]
 		with (
 			patch.object(csi, "get_challans_for_period", return_value=challans),
@@ -267,8 +375,6 @@ class TestCsiEndpoints(IntegrationTestCase):
 		self.assertEqual(end, getdate("2026-10-07"))
 
 	def test_csi_range_falls_back_to_quarter_without_challans(self):
-		from india_payroll.india_payroll.tds import csi
-
 		with (
 			patch.object(csi, "get_challans_for_period", return_value=[]),
 			patch.object(
@@ -284,249 +390,101 @@ class TestCsiEndpoints(IntegrationTestCase):
 
 
 TRACES_CHALLAN = {
-	"tan": "MUMW03366G",
+	"cin": "05100160710202605445",
 	"bsr_code": "0510016",
 	"challan_serial": "05445",
-	"paid_date_epoch": 1791311400000,
-	"challan_identification_number": "26100700476950HDFC",
-	"status": "UNCLAIMED",
-	"total_amount": 1928442,
+	"deposit_date": "2026-10-07",
+	"amount": 1928442.0,
+	"status": "unclaimed",
 	"minor_head": "200",
-	"section_code": "92B",
-	"tax_breakdown": [
-		{"section": "392", "tax_amount": 1854271, "surcharge": 0, "cess": 74171, "total_amount": 1928442}
-	],
-	"consumption_details": {"claimed_amount": 0, "available_amount": 1928442},
+	"section": "392",
+	"breakup": [{"section": "392", "tax": 1854271.0, "surcharge": 0.0, "cess": 74171.0, "total": 1928442.0}],
+	"consumption": None,
 }
 
 
-TAN = "MUMW03366G"
-SESSION = {
-	"access_token": "deductor-access",
-	"refresh_token": "deductor-refresh",
-	"access_token_expiry": 4102444800000,
-	"refresh_token_expiry": 4102444800000,
-}
-
-
-class _TracesClient:
-	def __init__(self, responses=None, error=None):
-		self.calls = []
-		self.responses = list(responses or [])
-		self.error = error
-
-	def request(self, method, endpoint, json_body=None, authorization=None, **kw):
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
-
-		self.calls.append((method, endpoint, json_body, authorization))
-		error = self.error(endpoint) if callable(self.error) else self.error
-		if error:
-			raise SandboxAPIError(error)
-		return self.responses.pop(0) if self.responses else {"code": 200}
-
-
-class TestTracesChallans(IntegrationTestCase):
+class TestTracesChallans(_APITestCase):
 	def setUp(self):
-		from india_payroll.india_payroll.tds import challans
+		super().setUp()
+		challans.keep_traces_password(TAN, "traces-password")
+		self.addCleanup(challans.forget_traces_password, TAN)
 
-		challans.end_traces_session(TAN)
-		self.addCleanup(challans.end_traces_session, TAN)
+	def _lookup(self):
+		return challans.fetch_challan(TDSClient(), TAN, "510016", "5445", "2026-10-07")
 
-	def _start_session(self, **overrides):
-		from india_payroll.india_payroll.tds import challans
-
-		challans.start_traces_session(
-			_TracesClient([{"code": 200, "data": dict(SESSION, **overrides)}]), TAN, "secret"
-		)
-
-	def test_paths_match_the_api_reference(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self.assertEqual(challans.TRACES_AUTH_ENDPOINT, "tds/traces/deductors/authenticate")
-		self.assertEqual(challans.TRACES_REFRESH_ENDPOINT, "tds/traces/deductors/refresh")
-		self.assertEqual(challans.CHALLAN_ENDPOINT, "tds/compliance/traces/deductors/challan")
-		self.assertEqual(challans.CHALLAN_SEARCH_ENDPOINT, "tds/compliance/traces/deductors/challans/search")
-
-	def test_login_sends_tan_and_password(self):
-		from india_payroll.india_payroll.tds import challans
-
-		client = _TracesClient([{"code": 200, "data": SESSION}])
-		challans.start_traces_session(client, "mumw03366g", "secret")
-		method, endpoint, body, authorization = client.calls[0]
-		self.assertEqual((method, endpoint), ("POST", challans.TRACES_AUTH_ENDPOINT))
-		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.traces.authentication.request")
-		self.assertEqual((body["tan"], body["password"]), (TAN, "secret"))
-		self.assertIsNone(authorization)
-
-	def test_rejected_password_asks_again(self):
-		from india_payroll.india_payroll.tds import challans
-
-		client = _TracesClient(error="Sandbox API error (401): Invalid credentials")
-		self.assertRaises(
-			challans.TracesCredentialsRequired, challans.start_traces_session, client, TAN, "wrong"
-		)
-
-	def test_challan_calls_carry_the_deductor_token_not_the_tan(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session()
-		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0}}])
-		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
-		_method, _endpoint, body, authorization = client.calls[0]
-		self.assertEqual(authorization, "deductor-access")
-		self.assertNotIn("tan", body)
-
-	def test_no_session_asks_for_the_password(self):
-		from india_payroll.india_payroll.tds import challans
-
-		client = _TracesClient()
-		self.assertRaises(
-			challans.TracesCredentialsRequired,
-			challans.search_challans,
-			client,
-			TAN,
-			"2026-07-01",
-			"2026-10-31",
-		)
-		self.assertEqual(client.calls, [])
-
-	def test_expired_access_token_is_refreshed(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session(access_token_expiry=0)
-		renewed = dict(SESSION, access_token="renewed-access", refresh_token="renewed-refresh")
-		client = _TracesClient(
-			[{"code": 200, "data": renewed}, {"code": 200, "data": {"data": [], "totalPages": 0}}]
-		)
-		challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
+	def test_lookup_sends_padded_particulars_and_the_password(self):
+		api = self.use_api(_ok({"challan": TRACES_CHALLAN}, 201))
+		self.assertEqual(self._lookup(), TRACES_CHALLAN)
+		self.assertEqual(api.calls[0].path, "challans/lookup")
 		self.assertEqual(
-			[(c[1], c[3]) for c in client.calls],
-			[
-				(challans.TRACES_REFRESH_ENDPOINT, "deductor-refresh"),
-				(challans.CHALLAN_SEARCH_ENDPOINT, "renewed-access"),
-			],
+			api.calls[0].body,
+			{
+				"tan": TAN,
+				"password": "traces-password",
+				"bsr_code": "0510016",
+				"challan_serial": "05445",
+				"deposit_date": "2026-10-07",
+			},
 		)
-
-	def test_rejected_refresh_asks_for_the_password(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session(access_token_expiry=0)
-		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
-		self.assertRaises(
-			challans.TracesCredentialsRequired,
-			challans.search_challans,
-			client,
-			TAN,
-			"2026-07-01",
-			"2026-10-31",
-		)
-		self.assertEqual([c[1] for c in client.calls], [challans.TRACES_REFRESH_ENDPOINT])
-
-	def test_session_ended_by_traces_asks_for_the_password(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session()
-		empty = {"code": 200, "data": {"data": [], "totalPages": 0}}
-		challans.search_challans(_TracesClient([empty]), TAN, "2026-07-01", "2026-10-31")
-
-		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
-		self.assertRaises(
-			challans.TracesCredentialsRequired,
-			challans.search_challans,
-			client,
-			TAN,
-			"2026-07-01",
-			"2026-10-31",
-		)
-		self.assertIsNone(frappe.cache.get_value(challans._session_key(TAN)))
-
-	def test_fresh_session_rejected_shows_the_error(self):
-		from india_payroll.india_payroll.tds import challans
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
-
-		self._start_session()
-		client = _TracesClient(error="Sandbox API error (403): Insufficient privilege")
-		with self.assertRaises(SandboxAPIError) as raised:
-			challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
-		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
-
-	def test_fetch_sends_particulars_as_padded_strings(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session()
-		client = _TracesClient([{"code": 200, "data": TRACES_CHALLAN}])
-		result = challans.fetch_challan(client, TAN, "510016", "5445", "2026-10-07")
-		self.assertEqual(result["challan_identification_number"], "26100700476950HDFC")
-		method, endpoint, body, _authorization = client.calls[0]
-		self.assertEqual((method, endpoint), ("POST", challans.CHALLAN_ENDPOINT))
-		self.assertEqual(body["@entity"], "in.co.sandbox.tds.compliance.challan.request")
-		self.assertEqual(body["bsr_code"], "0510016")
-		self.assertEqual(body["challan_serial"], "05445")
-		self.assertEqual(body["paid_date_epoch"], 1791311400000)
 
 	def test_challan_not_found_is_none(self):
-		from india_payroll.india_payroll.tds import challans
+		self.use_api(_ok({"challan": None}, 201))
+		self.assertIsNone(self._lookup())
 
-		self._start_session()
-		client = _TracesClient(error="Sandbox API error (521): Challan not found")
-		self.assertIsNone(challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07"))
+	def test_search(self):
+		api = self.use_api(_ok({"challans": [TRACES_CHALLAN], "total": 1}, 201))
+		found = challans.search_challans(TDSClient(), TAN, getdate("2026-07-01"), getdate("2026-10-31"))
+		self.assertEqual(found, [TRACES_CHALLAN])
+		self.assertEqual(api.calls[0].path, "challans/search")
+		self.assertEqual((api.calls[0].body["from"], api.calls[0].body["to"]), ("2026-07-01", "2026-10-31"))
+
+	def test_no_password_asks_for_it_without_a_call(self):
+		challans.forget_traces_password(TAN)
+		api = self.use_api()
+		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
+		self.assertEqual(api.calls, [])
+
+	def test_rejected_password_is_forgotten_and_asked_again(self):
+		self.use_api(_refused(422, "password_invalid", "TRACES refused the password."))
+		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
+		self.assertIsNone(challans._get_password(TAN))
 
 	def test_other_errors_are_not_swallowed(self):
-		from india_payroll.india_payroll.tds import challans
-		from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
-
-		self._start_session()
-		client = _TracesClient(error="Sandbox API error (500): Failed to log in to TRACES")
-		with self.assertRaises(SandboxAPIError) as raised:
-			challans.fetch_challan(client, TAN, "0510016", "05445", "2026-10-07")
-		self.assertNotIsInstance(raised.exception, challans.TracesCredentialsRequired)
-
-	def test_search_reads_every_page(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session()
-		second = dict(TRACES_CHALLAN, challan_serial="09470")
-		client = _TracesClient(
-			[
-				{"code": 200, "data": {"data": [TRACES_CHALLAN], "totalPages": 2, "totalElements": 2}},
-				{"code": 200, "data": {"data": [second], "totalPages": 2, "totalElements": 2}},
-			]
+		self.use_api(
+			_refused(422, "login_refused", "The account is locked."),
 		)
-		found = challans.search_challans(client, TAN, "2026-07-01", "2026-10-31")
-		self.assertEqual([c["challan_serial"] for c in found], ["05445", "09470"])
-		self.assertEqual([call[2]["page_number"] for call in client.calls], [0, 1])
-		self.assertEqual(client.calls[0][2]["@entity"], "in.co.sandbox.tds.compliance.challan.search")
+		with self.assertRaisesRegex(TDSAPIError, "account is locked"):
+			self._lookup()
+		self.assertIsNone(challans._get_password(TAN), "another try would count as a wrong login")
 
-	def test_empty_search_stops_after_one_page(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self._start_session()
-		client = _TracesClient([{"code": 200, "data": {"data": [], "totalPages": 0, "totalElements": 0}}])
-		self.assertEqual(challans.search_challans(client, TAN, "2026-07-01", "2026-10-31"), [])
-		self.assertEqual(len(client.calls), 1)
-
-	def test_paid_date_is_on_the_ist_calendar(self):
-		from india_payroll.india_payroll.tds import challans
-
-		self.assertEqual(challans.paid_date(TRACES_CHALLAN), getdate("2026-10-07"))
-		self.assertEqual(
-			challans.traces_key(TRACES_CHALLAN),
-			challans.challan_key("510016", "5445", "2026-10-07"),
-		)
+	def test_password_is_encrypted_in_the_cache_and_kept_per_user(self):
+		key = challans._password_key(TAN)
+		cached = frappe.cache.get_value(key, user=True, expires=True)
+		self.assertNotIn("traces-password", cached)
+		self.assertTrue(0 < frappe.cache.ttl(frappe.cache.make_key(key, user=True)) <= challans.PASSWORD_TTL)
+		with self.set_user("Guest"):
+			self.assertIsNone(challans._get_password(TAN))
 
 	def test_traces_values(self):
-		from india_payroll.india_payroll.tds import challans
-
 		found = challans.traces_values(TRACES_CHALLAN)
 		self.assertEqual(found["traces_status"], "UNCLAIMED")
-		self.assertEqual(found["traces_cin"], "26100700476950HDFC")
+		self.assertEqual(found["traces_cin"], "05100160710202605445")
 		self.assertEqual(found["traces_amount"], 1928442)
+		self.assertEqual(found["traces_claimed_amount"], 0)
 		self.assertEqual(found["traces_available_amount"], 1928442)
 		self.assertEqual(challans.traces_values(None)["traces_status"], challans.NOT_FOUND)
 
-	def test_new_challan_values_sum_the_breakdown(self):
-		from india_payroll.india_payroll.tds import challans
+		consumption = {"claimed_amount": 1928000.0, "available_amount": 442.0}
+		claimed = challans.traces_values({**TRACES_CHALLAN, "status": "claimed", "consumption": consumption})
+		self.assertEqual(claimed["traces_claimed_amount"], 1928000)
+		self.assertEqual(claimed["traces_available_amount"], 442)
 
+	def test_challan_is_matched_whatever_its_padding(self):
+		self.assertEqual(
+			challans.traces_key(TRACES_CHALLAN), challans.challan_key("510016", "5445", "2026-10-07")
+		)
+
+	def test_new_challan_values_sum_the_breakup(self):
 		values = challans.new_challan_values(TRACES_CHALLAN)
 		self.assertEqual(values["challan_date"], getdate("2026-10-07"))
 		self.assertEqual(values["tds_amount"], 1854271)
@@ -535,12 +493,9 @@ class TestTracesChallans(IntegrationTestCase):
 		self.assertEqual(values["minor_head"], "TDS Payable by Taxpayer (200)")
 
 	def test_summary_marks_salary_and_non_salary_tds(self):
-		from india_payroll.india_payroll.tds import challans
-
-		def tds_type(section_code, *sections):
-			challan = dict(TRACES_CHALLAN, section_code=section_code)
-			challan["tax_breakdown"] = [{"section": s, "tax_amount": 100} for s in sections]
-			return challans.summarize(challan)["tds_type"]
+		def tds_type(section, *sections):
+			breakup = [{"section": s, "tax": 100} for s in sections]
+			return challans.summarize({**TRACES_CHALLAN, "section": section, "breakup": breakup})["tds_type"]
 
 		self.assertEqual(challans.summarize(TRACES_CHALLAN)["tds_type"], "Salary")
 		self.assertEqual(challans.summarize(TRACES_CHALLAN)["section"], "392")
@@ -553,8 +508,6 @@ class TestTracesChallans(IntegrationTestCase):
 		self.assertIsNone(tds_type(None))
 
 	def test_search_range_reaches_the_month_after_quarter_end(self):
-		from india_payroll.india_payroll.tds import challans
-
 		with (
 			patch.object(
 				challans, "get_csi_date_range", return_value=(getdate("2026-07-01"), getdate("2026-09-30"))
@@ -570,98 +523,17 @@ class TestTracesChallans(IntegrationTestCase):
 				(getdate("2026-07-01"), getdate("2026-10-31")),
 			)
 
-	def test_mock_traces_mirrors_recorded_challans(self):
-		from india_payroll.india_payroll.tds import challans
 
-		session = _mock_response("POST", challans.TRACES_AUTH_ENDPOINT, {"tan": TAN, "password": "secret"})[
-			"data"
-		]
-		token = session["access_token"]
-		recorded = frappe._dict(
-			bsr_code="0510016",
-			challan_serial_no="05445",
-			challan_date=getdate("2026-10-07"),
-			deposit_amount=500,
-		)
-		search = {
-			"@entity": challans.CHALLAN_SEARCH_ENTITY,
-			"from_date_epoch": 1782844200000,
-			"to_date_epoch": 1793385000000,
-		}
-		with patch.object(frappe, "get_all", return_value=[recorded]):
-			found = _mock_response("POST", challans.CHALLAN_SEARCH_ENDPOINT, search, None, token)["data"][
-				"data"
-			]
-		self.assertEqual(
-			[challans.traces_key(c) for c in found],
-			[
-				challans.challan_key("0510016", "05445", "2026-10-07"),
-				challans.challan_key("0000000", "99999", "2026-10-31"),
-			],
-		)
-		self.assertEqual(found[0]["total_amount"], 500)
+class TestTracesPasswordAccess(IntegrationTestCase):
+	def test_password_change_checks_access_to_the_named_company(self):
+		with (
+			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_permission,
+			patch.object(challans, "keep_traces_password") as save,
+		):
+			self.assertRaises(frappe.PermissionError, challans.set_traces_password, "Other Co", "secret")
 
-		with patch.object(frappe.db, "get_value", return_value=500):
-			challan = _mock_response(
-				"POST",
-				challans.CHALLAN_ENDPOINT,
-				{"bsr_code": "0510016", "challan_serial": "05445", "paid_date_epoch": 1791311400000},
-				None,
-				token,
-			)["data"]
-		self.assertEqual(challans.traces_values(challan)["traces_amount"], 500)
-
-		refreshed = _mock_response(
-			"POST", challans.TRACES_REFRESH_ENDPOINT, None, None, session["refresh_token"]
-		)
-		self.assertEqual(refreshed["data"]["access_token"], token)
-		self.assertEqual(_mock_response("POST", challans.CHALLAN_ENDPOINT, {}, None, "stale")["code"], 403)
-
-	def test_deductor_tokens_masked(self):
-		masked = mask_sensitive({"access_token": "a", "refresh_token": "r", "access_token_expiry": 1})
-		self.assertEqual(masked["access_token"], "***masked***")
-		self.assertEqual(masked["refresh_token"], "***masked***")
-		self.assertEqual(masked["access_token_expiry"], 1)
-
-	def test_traces_password_masked(self):
-		masked = mask_sensitive({"tan": "MUMW03366G", "password": "secret"})
-		self.assertEqual(masked["password"], "***masked***")
-		self.assertEqual(masked["tan"], "MUMW03366G")
-
-
-class TestSecretMasking(IntegrationTestCase):
-	def test_sensitive_values_masked(self):
-		masked = mask_sensitive(
-			{"x-api-key": "k", "x-api-secret": "s", "authorization": "tok", "x-api-version": "1.0.0"}
-		)
-		self.assertEqual(masked["x-api-key"], "***masked***")
-		self.assertEqual(masked["x-api-secret"], "***masked***")
-		self.assertEqual(masked["authorization"], "***masked***")
-		self.assertEqual(masked["x-api-version"], "1.0.0")  # not sensitive
-
-	def test_nested_masking(self):
-		# Secrets nested in sub-dicts and lists must also be masked.
-		masked = mask_sensitive({"data": {"access_token": "JWT", "items": [{"api_secret": "s"}]}, "ok": True})
-		self.assertEqual(masked["data"]["access_token"], "***masked***")
-		self.assertEqual(masked["data"]["items"][0]["api_secret"], "***masked***")
-		self.assertEqual(masked["ok"], True)
-
-	def test_auth_response_token_masked(self):
-		# The authenticate() response carries access_token; it must not be logged raw.
-		masked = mask_sensitive({"access_token": "supersecretjwt"})
-		self.assertEqual(masked["access_token"], "***masked***")
-
-	def test_csi_otp_masked(self):
-		masked = mask_sensitive({"reference_id": "FOS1", "otp": "241051"})
-		self.assertEqual(masked["otp"], "***masked***")
-		self.assertEqual(masked["reference_id"], "FOS1")
-
-	def test_set_is_immutable(self):
-		from india_payroll.india_payroll.tds.sandbox_client import SENSITIVE_KEYS
-
-		self.assertIsInstance(SENSITIVE_KEYS, frozenset)
-		with self.assertRaises(AttributeError):
-			SENSITIVE_KEYS.add("foo")
+		self.assertEqual(has_permission.call_args.kwargs["doc"].company, "Other Co")
+		save.assert_not_called()
 
 
 class TestTDSChallanValidation(IntegrationTestCase):
@@ -711,295 +583,14 @@ class TestQuarterDateRange(IntegrationTestCase):
 			self.assertEqual(e, getdate(end), f"{quarter} end")
 
 
-class _FakeDoc:
-	def __init__(self, **fields):
-		self.name = "TDS-RET-TEST"
-		self._fields = fields
-
-	def get(self, key):
-		return self._fields.get(key)
-
-	def db_set(self, key, value):
-		self._fields[key] = value
-
-
-class TestTxtRegenerationClears(IntegrationTestCase):
-	def test_result_txt_clears_stale_downstream_artifacts(self):
-		doc = _FakeDoc(
-			txt_file="/old.txt",
-			csi_file="/x.csi",
-			fvu_file="/x.fvu",
-			form_27a="/x-27A.pdf",
-		)
-		with (
-			patch.object(filing, "_attach") as attach,
-			patch.object(filing, "_download_result", return_value=b"NEW-TXT"),
-		):
-			filing._result_txt(doc, None, {"txt_base64": ""})
-
-		attach.assert_called_once()
-		self.assertEqual(attach.call_args[0][1], "txt_file")
-		self.assertIsNone(doc.get("fvu_file"))
-		self.assertIsNone(doc.get("form_27a"))
-		# The CSI is an OLTAS artefact, independent of the TXT, and costs a TRACES
-		# OTP to re-obtain — regenerating the TXT must not discard it.
-		self.assertEqual(doc.get("csi_file"), "/x.csi")
-
-
-class _FakeClient:
-	"""Serves the mock:// URLs the mocked job responses hand out."""
-
-	def fetch_file(self, url):
-		return _mock_file_bytes(url)
-
-
-class TestJobResponseParsing(IntegrationTestCase):
-	def test_create_job_returns_presigned_upload_urls(self):
-		# Regression: the upload URL is `json_url`; missing it means the payload is
-		# never uploaded, so the job never leaves "created".
-		for endpoint, field in (
-			("tds/analytics/potential-notices", "json_url"),
-			("tds/reports/txt", "json_url"),
-			("tds/compliance/e-file", "fvu_upload_file_url"),
-		):
-			data = _mock_response("POST", endpoint, {"tan": "ABCD12345E"})["data"]
-			self.assertTrue(data.get("job_id"), endpoint)
-			self.assertEqual(data.get("status"), "created", endpoint)
-			self.assertTrue(data.get(field), f"{endpoint} -> {field}")
-
-	def test_fvu_job_returns_both_upload_urls(self):
-		data = _mock_response("POST", "tds/compliance/fvu/generate", {"tan": "ABCD12345E"})["data"]
-		self.assertTrue(data.get("txt_file_upload_url"))
-		self.assertTrue(data.get("csi_file_upload_url"))
-
-	def test_correction_fvu_job_also_returns_conso_upload_url(self):
-		regular = _mock_response(
-			"POST", "tds/compliance/fvu/generate", {"tan": "ABCD12345E", "filing_type": "regular"}
-		)["data"]
-		correction = _mock_response(
-			"POST", "tds/compliance/fvu/generate", {"tan": "ABCD12345E", "filing_type": "correction"}
-		)["data"]
-		self.assertNotIn("conso_file_upload_url", regular)
-		self.assertTrue(correction.get("conso_file_upload_url"))
-
-	def test_poll_returns_documented_result_urls(self):
-		cases = {
-			"tds/analytics/potential-notices": "potential_notice_report_url",
-			"tds/reports/txt": "txt_url",
-			"tds/compliance/fvu/generate": "fvu_zip_file_url",
-		}
-		for endpoint, field in cases.items():
-			data = _mock_response("GET", endpoint)["data"]
-			self.assertEqual(data.get("status"), "succeeded", endpoint)
-			self.assertTrue(data.get(field), f"{endpoint} -> {field}")
-
-	def test_download_result_follows_result_url(self):
-		data = _mock_response("GET", "tds/reports/txt")["data"]
-		self.assertEqual(filing._download_result(_FakeClient(), data, "txt"), b"MOCK-TXT-FILE\n")
-
-	def test_download_result_throws_when_absent(self):
-		self.assertRaises(
-			frappe.ValidationError, filing._download_result, _FakeClient(), {"status": "succeeded"}, "txt"
-		)
-
-
-class TestPollGuards(IntegrationTestCase):
-	def test_submitted_return_is_not_polled(self):
-		# Filing log rows are not allow-on-submit, so polling a submitted return would
-		# raise UpdateAfterSubmitError instead of quietly doing nothing.
-		submitted = frappe._dict(docstatus=1, get_open_job=lambda: 1 / 0)
-		with patch.object(filing.frappe, "get_doc", return_value=submitted):
-			filing.poll_return("TDS-RET-SUBMITTED")
-
-	def test_draft_without_open_job_is_a_noop(self):
-		draft = frappe._dict(docstatus=0, get_open_job=lambda: None)
-		with patch.object(filing.frappe, "get_doc", return_value=draft):
-			filing.poll_return("TDS-RET-DRAFT")
-
-
-class _PollDoc:
-	def __init__(self, job_id="JOB-1"):
-		self.name = "TDS-RET-POLL"
-		self.docstatus = 0
-		self.filing_status = "Generating TXT"
-		self.txt_file = None
-		self.filing_actions = [
-			frappe._dict(
-				name="row-1", request_type="Generate TXT", status="created", job_id=job_id, creation_time=None
-			)
-		]
-		self.saved = 0
-
-	def get(self, key):
-		return getattr(self, key, None)
-
-	def get_open_job(self):
-		row = self.filing_actions[0]
-		return {"request_type": row.request_type, "job_id": row.job_id, "row": row.name}
-
-	def set_status(self, status, save=True):
-		self.filing_status = status
-
-	def add_action(self, request_type, status, message=None, save=True, **kwargs):
-		self.filing_actions.append(frappe._dict(request_type=request_type, status=status, message=message))
-
-	def save(self, **kwargs):
-		self.saved += 1
-
-	def reload(self):
-		pass
-
-	def db_set(self, key, value):
-		setattr(self, key, value)
-
-
-class _PollClient:
-	def __init__(self, data, sandbox_mode=1, fetch_error=None):
-		self.data = data
-		self.sandbox_mode = sandbox_mode
-		self.fetch_error = fetch_error
-		self.fetched = []
-
-	def request(self, method, endpoint, params=None, **kwargs):
-		return {"code": 200, "data": {"job_id": params["job_id"], **self.data}}
-
-	def fetch_file(self, url):
-		self.fetched.append(url)
-		if self.fetch_error:
-			raise self.fetch_error
-		return b"TXT"
-
-
-class TestPollClosesUnusableJobs(IntegrationTestCase):
-	def _poll(self, doc, client):
-		with (
-			patch.object(filing.frappe, "get_doc", return_value=doc),
-			patch.object(filing, "SandboxTDSClient", return_value=client),
-			patch.object(filing, "_attach"),
-			patch.object(filing.telemetry, "on_filing_step_finished") as finished,
-			patch.object(filing.frappe, "log_error"),
-		):
-			filing.poll_return(doc.name)
-		return finished
-
-	def test_test_host_sample_job_fails_the_step_without_downloading(self):
-		doc = _PollDoc()
-		client = _PollClient(
-			{"job_id": "SAMPLE-JOB", "status": "succeeded", "txt_url": "https://s3.example/report.txt"}
-		)
-		finished = self._poll(doc, client)
-
-		self.assertEqual(doc.filing_status, "Failed")
-		self.assertEqual(doc.filing_actions[0].status, "failed")
-		self.assertIn("test environment", doc.filing_actions[-1].message)
-		self.assertEqual(client.fetched, [])
-		self.assertEqual(finished.call_args[0][2], "sample_response")
-
-	def test_different_job_on_live_host_is_not_used(self):
-		doc = _PollDoc()
-		client = _PollClient(
-			{"job_id": "OTHER-JOB", "status": "succeeded", "txt_url": "https://s3.example/report.txt"},
-			sandbox_mode=0,
-		)
-		self._poll(doc, client)
-
-		self.assertEqual(doc.filing_status, "Failed")
-		self.assertNotIn("test environment", doc.filing_actions[-1].message)
-		self.assertEqual(client.fetched, [])
-
-	def test_result_download_failure_closes_the_job(self):
-		doc = _PollDoc()
-		client = _PollClient(
-			{"status": "succeeded", "txt_url": "https://s3.example/report.txt"},
-			fetch_error=frappe.ValidationError(
-				"404 Not Found for url: https://s3.example/report.txt?X-Amz-Signature=abc"
-			),
-		)
-		finished = self._poll(doc, client)
-
-		self.assertEqual(doc.filing_status, "Failed")
-		self.assertEqual(doc.filing_actions[0].status, "failed")
-		self.assertIn("404 Not Found", doc.filing_actions[-1].message)
-		self.assertNotIn("X-Amz-Signature", doc.filing_actions[-1].message)
-		self.assertEqual(finished.call_args[0][2], "result_failed")
-
-	def test_matching_success_still_advances(self):
-		doc = _PollDoc()
-		client = _PollClient({"status": "succeeded", "txt_url": "https://s3.example/report.txt"})
-		finished = self._poll(doc, client)
-
-		self.assertEqual(doc.filing_status, "TXT Generated")
-		self.assertEqual(doc.filing_actions[0].status, "succeeded")
-		self.assertEqual(finished.call_args[0][2], "succeeded")
-
-	def test_mock_poll_echoes_the_polled_job(self):
-		data = _mock_response("GET", "tds/reports/txt", params={"job_id": "MOCK-txt-ABCD12345E"})["data"]
-		self.assertEqual(data["job_id"], "MOCK-txt-ABCD12345E")
-
-
-class _RecordingClient:
-	"""Captures what upload_to_presigned_url was called with."""
-
-	def __init__(self, status=200):
-		self.status = status
-		self.uploads = []
-
-	def upload_to_presigned_url(self, url, content, content_type, **kwargs):
-		self.uploads.append((url, content, content_type, kwargs))
-		return self.status
-
-
-class TestPresignedUpload(IntegrationTestCase):
-	def test_s3_error_body_is_surfaced(self):
-		# A 403 SignatureDoesNotMatch must raise with the S3 body, not log as "uploaded".
-		client = SandboxTDSClient.__new__(SandboxTDSClient)
-		client.mock = 0
-		client.api_secret = None
-		client._session = _FakeSession(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>")
-		logged = {}
-		with patch.object(SandboxTDSClient, "_log_request", lambda self, **kw: logged.update(kw)):
-			with self.assertRaises(frappe.ValidationError) as ctx:
-				client.upload_to_presigned_url("https://s3.example/upload?sig=x", b"{}", "application/json")
-		self.assertIn("SignatureDoesNotMatch", str(ctx.exception))
-		self.assertIsNotNone(logged["error"])
-		self.assertEqual(logged["output"]["status_code"], 403)
-
-	def test_success_logs_real_status_and_etag(self):
-		client = SandboxTDSClient.__new__(SandboxTDSClient)
-		client.mock = 0
-		client.api_secret = None
-		client._session = _FakeSession(200, "", {"ETag": '"abc123"'})
-		logged = {}
-		with patch.object(SandboxTDSClient, "_log_request", lambda self, **kw: logged.update(kw)):
-			status = client.upload_to_presigned_url(
-				"https://s3.example/upload?sig=x", b"{}", "application/json"
-			)
-		self.assertEqual(status, 200)
-		self.assertIsNone(logged["error"])
-		self.assertEqual(logged["output"]["etag"], '"abc123"')
-
-	def test_long_presigned_url_does_not_break_the_log_row(self):
-		# request_description is Data/varchar(140); overflowing it used to drop the row.
-		long_url = "https://bucket.s3.ap-south-1.amazonaws.com/" + "k" * 400
-		desc = f"PUT {long_url}"[:140]
-		self.assertEqual(len(desc), 140)
-
-
-class _FakeSession:
-	def __init__(self, status_code, text, headers=None):
-		self._status_code = status_code
-		self._text = text
-		self._headers = headers or {}
-
-	def put(self, url, data=None, headers=None, timeout=None):
-		return frappe._dict(status_code=self._status_code, text=self._text, headers=self._headers)
-
-
-class TestStuckAtCreated(IntegrationTestCase):
-	def test_created_has_a_shorter_deadline_than_the_overall_timeout(self):
-		# A job awaiting its payload should fail fast, not burn the full 180 min.
-		self.assertLess(filing.MAX_CREATED_MINUTES, filing.MAX_JOB_AGE_MINUTES)
-		self.assertIn("created", filing.PENDING_STATUSES)
+def _supported_return(**values):
+	return frappe._dict(
+		check_permission=lambda perm: None,
+		financial_year="2026-2027",
+		quarter="Q2",
+		return_type="Original",
+		**values,
+	)
 
 
 class TestSkipValidation(IntegrationTestCase):
@@ -1019,158 +610,1057 @@ class TestSkipValidation(IntegrationTestCase):
 	def test_reason_is_required(self):
 		for blank in ("", "   ", None):
 			with patch.object(filing.frappe, "get_doc") as get_doc:
-				get_doc.return_value = frappe._dict(docstatus=0, check_permission=lambda perm: None)
+				get_doc.return_value = _supported_return(docstatus=0)
 				self.assertRaises(frappe.ValidationError, filing.skip_validation, "TDS-RET-X", blank)
 
 	def test_submitted_return_cannot_be_skipped(self):
 		with patch.object(filing.frappe, "get_doc") as get_doc:
-			get_doc.return_value = frappe._dict(docstatus=1, check_permission=lambda perm: None)
+			get_doc.return_value = _supported_return(docstatus=1)
 			self.assertRaises(frappe.ValidationError, filing.skip_validation, "TDS-RET-X", "because")
 
 	def test_cannot_skip_while_another_step_runs(self):
-		doc = frappe._dict(
-			docstatus=0,
-			check_permission=lambda perm: None,
-			filing_status="Generating TXT",
-		)
+		doc = _supported_return(docstatus=0, filing_status="Generating TXT")
 		with patch.object(filing.frappe, "get_doc", return_value=doc):
 			with self.assertRaises(frappe.ValidationError) as ctx:
 				filing.skip_validation("TDS-RET-X", "because")
 		self.assertIn("Generating TXT", str(ctx.exception))
 
 
-# --------------------------------------------------------------- workbook checks
-# A purpose-built checker for Sandbox's workbook schemas. They have a fixed shape
-# (workbook -> sheets oneOf -> blocks oneOf -> list|table), so a generic JSON Schema
-# engine is not needed — and two upstream defects mean one would reject Sandbox's own
-# example workbook anyway:
-#
-#   * `"type": "long"` is not a JSON Schema type.
-#   * Some columns declare a `type` permitting values their `enum` forbids, e.g.
-#     {"type": ["boolean", "null"], "enum": ["true", "false"]} — unsatisfiable.
-#
-# Both are handled below; genuine string enums (minor_head, nature_of_payment, …)
-# stay enforced.
-
-TYPE_CHECKS = {
-	"string": str,
-	"integer": int,
-	"long": int,
-	"number": (int, float),
-	"boolean": bool,
-	"object": dict,
-	"array": list,
-}
+SCHEMA = json.loads((Path(__file__).parent / "test_data" / "statement_138.schema.json").read_text())
+JSON_TYPES = {"object": dict, "array": list, "string": str, "number": (int, float), "boolean": bool}
 
 
-def _types_of(spec):
-	declared = spec.get("type")
-	return set(declared if isinstance(declared, list) else [declared])
+def _schema_errors(value, schema, where="$"):
+	"""Checks a value against the parts of JSON Schema that the API's published schema uses."""
+	if ref := schema.get("$ref"):
+		schema = SCHEMA["$defs"][ref.rsplit("/", 1)[-1]]
+	types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+	if not any(
+		isinstance(value, JSON_TYPES[t]) and (t == "boolean" or not isinstance(value, bool)) for t in types
+	):
+		return [f"{where}: {value!r} is not {types}"]
 
-
-def _type_ok(value, types):
-	if value is None:
-		return "null" in types
-	for name in types:
-		expected = TYPE_CHECKS.get(name)
-		if not expected:
-			continue
-		# bool is an int subclass; keep them distinct.
-		if isinstance(value, bool) != (name == "boolean"):
-			continue
-		if isinstance(value, expected):
-			return True
-	return False
-
-
-def _enum_ok(value, spec, types):
-	enum = spec.get("enum")
-	if not enum:
-		return True
-	if value is None and "null" in types:
-		return True
-	# Contradictory enum (see note above) — the declared type is authoritative.
-	if all(isinstance(v, str) for v in enum) and "string" not in types:
-		return True
-	return value in enum
-
-
-def _check_value(value, spec, where, errors):
-	types = _types_of(spec)
-	if not _type_ok(value, types):
-		errors.append(f"{where}: {value!r} is not of type {sorted(t for t in types if t)}")
-		return
-	if not _enum_ok(value, spec, types):
-		errors.append(f"{where}: {value!r} not in {spec['enum']}")
-	pattern = spec.get("pattern")
-	if pattern and isinstance(value, str) and not re.search(pattern, value):
-		errors.append(f"{where}: {value!r} does not match {pattern}")
-	maximum = spec.get("maximum")
-	if maximum is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
-		if value > maximum:
-			errors.append(f"{where}: {value} exceeds maximum {maximum}")
-
-
-def _pick(specs, name, where, errors):
-	for spec in specs:
-		if spec["properties"]["name"]["enum"][0] == name:
-			return spec
-	errors.append(f"{where}: unexpected '{name}'")
-	return None
-
-
-def _check_list_block(block, spec, where, errors):
-	properties = spec["properties"]["items"]["items"]["properties"]
-	for item in block["items"]:
-		for key, value in item.items():
-			if key not in properties:
-				errors.append(f"{where}: unknown key '{key}'")
-				continue
-			_check_value(value, properties[key], f"{where}.{key}", errors)
-
-
-def _check_table_block(block, spec, where, errors):
-	expected = [col["enum"][0] for col in spec["properties"]["header"]["items"]]
-	if block["header"] != expected:
-		extra = set(block["header"]) - set(expected)
-		missing = set(expected) - set(block["header"])
-		errors.append(f"{where}.header mismatch (unexpected={sorted(extra)}, missing={sorted(missing)})")
-		return
-
-	rows_spec = spec["properties"]["rows"]["items"]
-	columns = rows_spec["items"]
-	low = rows_spec.get("minItems", len(columns))
-	high = rows_spec.get("maxItems", len(columns))
-	for index, row in enumerate(block["rows"]):
-		if not low <= len(row) <= high:
-			errors.append(f"{where}.rows[{index}]: {len(row)} columns, expected {low}..{high}")
-			continue
-		for value, column, name in zip(row, columns, expected, strict=False):
-			_check_value(value, column, f"{where}.rows[{index}].{name}", errors)
-
-
-def validate_workbook(book, schema):
-	"""Return a list of human-readable schema violations (empty when valid)."""
 	errors = []
-	for key in ("name", "@entity"):
-		_check_value(book.get(key), schema["properties"][key], key, errors)
-
-	sheet_specs = schema["properties"]["sheets"]["items"]["oneOf"]
-	for sheet in book["sheets"]:
-		sheet_spec = _pick(sheet_specs, sheet["name"], "sheets", errors)
-		if not sheet_spec:
-			continue
-		block_specs = sheet_spec["properties"]["blocks"]["items"]["oneOf"]
-		for block in sheet["blocks"]:
-			where = f"{sheet['name']}.{block['name']}"
-			block_spec = _pick(block_specs, block["name"], sheet["name"], errors)
-			if not block_spec:
-				continue
-			if block["@entity"] == "list":
-				_check_list_block(block, block_spec, where, errors)
+	if isinstance(value, dict):
+		errors += [f"{where}: {key} is missing" for key in schema.get("required", []) if key not in value]
+		for key, item in value.items():
+			if key in schema["properties"]:
+				errors += _schema_errors(item, schema["properties"][key], f"{where}.{key}")
 			else:
-				_check_table_block(block, block_spec, where, errors)
+				errors.append(f"{where}: {key} is not a field")
+	elif isinstance(value, list):
+		for i, item in enumerate(value):
+			errors += _schema_errors(item, schema["items"], f"{where}[{i}]")
+	elif isinstance(value, str):
+		if "pattern" in schema and not re.search(schema["pattern"], value):
+			errors.append(f"{where}: {value!r} does not match the pattern")
+		if schema.get("format") == "date" and str(getdate(value)) != value:
+			errors.append(f"{where}: {value!r} is not a date")
 	return errors
+
+
+def _challan_row(**values):
+	return frappe._dict(
+		{
+			"name": "TDS-CH-0001",
+			"challan_serial_no": "12345",
+			"bsr_code": "1234567",
+			"challan_date": getdate("2026-08-07"),
+			"minor_head": "TDS Payable by Taxpayer (200)",
+			"tds_amount": 5000,
+			"surcharge_amount": 0,
+			"education_cess": 0,
+			"interest": 0,
+			"fee": 0,
+			"others": 0,
+			"deposit_amount": 5000,
+			**values,
+		}
+	)
+
+
+def _return(deductee=None, **values):
+	row = frappe._dict(
+		{
+			"idx": 1,
+			"employee": "EMP-0001",
+			"employee_name": "Priya Patel",
+			"pan": "XXXPX5678A",
+			"date_of_payment": "2026-07-31",
+			"date_of_deduction": "2026-07-31",
+			"amount_paid": 100000,
+			"tax_deducted": 5000,
+			"challan": "TDS-CH-0001",
+			"is_pan_operative": 1,
+			"surcharge": 0,
+			"health_and_education_cess": 0,
+			"tax_deposited": 5000,
+			**(deductee or {}),
+		}
+	)
+	return frappe._dict(
+		{
+			"company": "ACME",
+			"financial_year": "2026-2027",
+			"quarter": "Q2",
+			"form_type": "24Q",
+			"tan": TAN,
+			"pan": "AAACA1234Z",
+			"previous_receipt_number": "123456789012345",
+			"deductor_name": "ACME PRIVATE LIMITED",
+			"deductor_gstin": "24AAACA1234Z1ZP",
+			"deductor_type_code": "K - Company",
+			"deductor_email": "tds@acme.test",
+			"deductor_contact_number": "+91 98765 43210",
+			"deductor_flat_door_block_number": "A-901",
+			"deductor_post_office": "NAVRANGPURA",
+			"deductor_road_street": "RELIEF ROAD",
+			"deductor_area_locality": "CBD",
+			"deductor_district": "AHMEDABAD",
+			"deductor_state": "Gujarat",
+			"deductor_postal_code": "380001",
+			"responsible_person_name": "Tony Stark",
+			"responsible_person_pan": "DKLPT3483J",
+			"responsible_person_designation": "MANAGER",
+			"deductees": [row],
+			**values,
+		}
+	)
+
+
+class TestStatement(IntegrationTestCase):
+	def _build(self, doc=None, challans=None, for_check=False, earlier=0.0):
+		with (
+			patch.object(statement, "get_challan_rows", return_value=challans or [_challan_row()]),
+			patch.object(statement, "previously_utilised", return_value=earlier),
+			patch.object(
+				data_assembly,
+				"get_quarter_date_range",
+				return_value=(getdate("2026-07-01"), getdate("2026-09-30")),
+			),
+		):
+			return statement.build_statement(doc or _return(), for_check)
+
+	def _entry(self, **values):
+		return self._build(_return(values))["challans"][0]["entries"][0]
+
+	def test_both_bodies_match_the_published_schema(self):
+		self.assertEqual(_schema_errors(self._build(), SCHEMA["$defs"]["statement_138"]), [])
+		check = self._build(for_check=True, earlier=100)
+		self.assertEqual(_schema_errors(check, SCHEMA["$defs"]["defaults_138"]), [])
+
+		nil = _challan_row(deposit_amount=0, tds_amount=0, bsr_code=None, challan_serial_no=None)
+		doc = _return({"tax_deducted": 0, "tax_deposited": 0})
+		self.assertEqual(_schema_errors(self._build(doc, [nil]), SCHEMA["$defs"]["statement_138"]), [])
+
+	def test_the_schema_check_finds_mistakes(self):
+		for change in (
+			{"unknown": "x"},
+			{"challans": None},
+			{"previous_statement_filed": "Y"},
+			{"previous_receipt_number": "1^2"},
+		):
+			self.assertTrue(_schema_errors({**self._build(), **change}, SCHEMA["$defs"]["statement_138"]))
+
+	def test_deductor(self):
+		body = self._build()
+		self.assertEqual(
+			body["deductor"],
+			{
+				"name": "ACME PRIVATE LIMITED",
+				"pan": "AAACA1234Z",
+				"address": {
+					"flat": "A-901",
+					"post_office": "NAVRANGPURA",
+					"road": "RELIEF ROAD",
+					"area": "CBD",
+					"district": "AHMEDABAD",
+					"state": "11",
+					"pincode": "380001",
+					"country": "INDIA",
+				},
+				"email": "tds@acme.test",
+				"phone_country_code": "91",
+				"phone_number": "9876543210",
+				"deductor_type": "K",
+				"gstin": "24AAACA1234Z1ZP",
+			},
+		)
+
+	def test_responsible_person_falls_back_to_the_deductors_address(self):
+		person = self._build(_return(rp_district="SURAT"))["responsible_person"]
+		self.assertEqual(person["address"]["district"], "SURAT")
+		self.assertEqual(person["address"]["state"], "11")
+		self.assertEqual(person["email"], "tds@acme.test")
+
+	def test_challan_keeps_tax_apart_from_interest_and_fee(self):
+		challan = _challan_row(
+			tds_amount=4800, education_cess=200, interest=300, fee=200, deposit_amount=5500
+		)
+		body = self._build(challans=[challan])["challans"][0]
+		self.assertEqual((body["tax"], body["interest"], body["fee"]), (5000, 300, 200))
+		self.assertEqual(body["bsr_code"], "1234567")
+		self.assertEqual(body["challan_serial_number"], "12345")
+		self.assertEqual(body["challan_date"], "2026-08-07")
+		self.assertEqual((body["payment_mode"], body["minor_head"]), ("C", "200"))
+
+	def test_deductions_go_under_their_challan(self):
+		doc = _return()
+		doc.deductees.append(frappe._dict(doc.deductees[0], employee_name="Asha", challan="TDS-CH-0002"))
+		challans = [_challan_row(), _challan_row(name="TDS-CH-0002")]
+		names = [[e["name"] for e in c["entries"]] for c in self._build(doc, challans)["challans"]]
+		self.assertEqual(names, [["Priya Patel"], ["Asha"]])
+
+	def test_entry_amounts_include_surcharge_and_cess(self):
+		entry = self._entry(tax_deducted=4000, surcharge=600, health_and_education_cess=400, tax_deposited=0)
+		self.assertEqual((entry["tax_deducted"], entry["tax_deposited"]), (5000, 5000))
+		self.assertTrue(entry["deduction_deposited"])
+		self.assertFalse(self._entry(tax_deposited=3000)["deduction_deposited"])
+
+	def test_deposit_date_is_the_challans_not_the_deductions(self):
+		entry = self._entry()
+		self.assertEqual(entry["date_of_deduction"], "2026-07-31")
+		self.assertEqual(entry["date_of_deposit"], "2026-08-07")
+
+	def test_nil_challan(self):
+		nil = _challan_row(deposit_amount=0, tds_amount=0)
+		challan = self._build(_return({"tax_deducted": 0, "tax_deposited": 0}), [nil])["challans"][0]
+		self.assertTrue(challan["nil_challan"])
+		self.assertEqual(challan["challan_date"], "2026-09-30")
+		self.assertFalse(challan.keys() & {"bsr_code", "challan_serial_number", "payment_mode"})
+		self.assertFalse(challan["entries"][0].keys() & {"date_of_deduction", "date_of_deposit"})
+
+	def test_facts_only_the_check_takes(self):
+		challan = self._build(for_check=True, earlier=1200)["challans"][0]
+		self.assertEqual(challan["credit_used_elsewhere"], 1200)
+		self.assertIs(challan["entries"][0]["pan_operative"], True)
+
+		unticked = self._build(_return({"is_pan_operative": 0}), for_check=True)["challans"][0]
+		self.assertNotIn("pan_operative", unticked["entries"][0], "unticked may just mean not filled in")
+		self.assertNotIn("credit_used_elsewhere", unticked)
+
+	def test_state_codes(self):
+		for name, code in (
+			("Jammu & Kashmir", "14"),
+			("jammu and kashmir", "14"),
+			("Puducherry", "25"),
+			("Dadra and Nagar Haveli and Daman and Diu", "07"),
+			("27", "27"),
+		):
+			self.assertEqual(statement._state_code(name, "State"), code, name)
+		for name in ("Bombay", "GJ", "99"):
+			self.assertRaisesRegex(frappe.ValidationError, name, statement._state_code, name, "State")
+
+	def test_section_code_follows_the_deductor_type(self):
+		for deductor_type, code in (
+			("K - Company", "1002"),
+			("A - Central Government", "1003"),
+			("S - State Government", "1001"),
+		):
+			doc = _return(deductor_type_code=deductor_type)
+			self.assertEqual(self._build(doc)["challans"][0]["entries"][0]["section_code"], code)
+
+	def test_section_code_is_not_guessed_for_other_government_bodies(self):
+		doc = _return(deductor_type_code="H - Autonomous Body (State Govt.)")
+		self.assertRaisesRegex(frappe.ValidationError, "Deductor Type H", self._build, doc)
+
+	def test_every_deductor_type_is_decided(self):
+		options = frappe.get_meta("TDS Return").get_field("deductor_type_code").options.split("\n")
+		types = {statement._code(option) for option in options if option}
+		self.assertEqual(types - statement.SECTION_CODES.keys(), set("DEGHLN"))
+
+	def test_reason_must_be_a_code(self):
+		self.assertEqual(self._entry(reason_for_lower_deduction="a")["reason_code"], "A")
+		self.assertNotIn("reason_code", self._entry(reason_for_lower_deduction=""))
+		with self.assertRaisesRegex(frappe.ValidationError, "Row 1.*low income"):
+			self._entry(reason_for_lower_deduction="low income")
+
+	def test_previous_statement(self):
+		body = self._build()
+		self.assertIs(body["previous_statement_filed"], True)
+		self.assertEqual(body["previous_receipt_number"], "123456789012345")
+
+		first = self._build(_return(quarter="Q1", previous_receipt_number=None))
+		self.assertIs(first["previous_statement_filed"], False)
+		none_filed = self._build(_return(no_previous_statement=1))
+		self.assertIs(none_filed["previous_statement_filed"], False)
+		self.assertNotIn("previous_receipt_number", none_filed)
+
+		for number in (None, "12345"):
+			doc = _return(previous_receipt_number=number)
+			self.assertRaisesRegex(frappe.ValidationError, "Previous Receipt Number", self._build, doc)
+
+	def test_complete_details_report_nothing_missing(self):
+		self.assertEqual(statement.missing_details(_return()), [])
+
+	def test_missing_details_are_named_as_on_the_form(self):
+		missing = statement.missing_details(_return(pan=None, responsible_person_designation=" "))
+		self.assertEqual(missing, ["Deductor: PAN", "Responsible Person: Designation"])
+
+	def test_government_deductors_need_more_details(self):
+		self.assertEqual(
+			statement.missing_details(_return(deductor_type_code="S - State Government")),
+			["Deductor: Government State Code"],
+		)
+		self.assertEqual(
+			statement.missing_details(_return(deductor_type_code="A - Central Government")),
+			["Deductor: Ministry Code"],
+		)
+
+
+class TestChallanMismatches(IntegrationTestCase):
+	def _mismatches(self, deductee=None, challans=None, earlier=0.0):
+		with (
+			patch.object(statement, "get_challan_rows", return_value=challans or [_challan_row()]),
+			patch.object(statement, "previously_utilised", return_value=earlier),
+		):
+			return statement.challan_payment_mismatches(_return(deductee))
+
+	def test_fully_drawn_challan_reports_no_mismatch(self):
+		self.assertEqual(self._mismatches(), [])
+
+	def test_partly_used_challan_is_allowed(self):
+		# A challan may hold more than the return draws — the balance carries over.
+		self.assertEqual(self._mismatches({"tax_deducted": 4000}), [])
+
+	def test_unlinked_deduction_row_is_reported(self):
+		problems = self._mismatches({"challan": None})
+		self.assertEqual(len(problems), 1, "the untouched challan is not a problem")
+		self.assertIn("not linked to any challan", problems[0])
+
+	def test_challan_of_another_quarter_is_reported(self):
+		problems = self._mismatches({"challan": "TDS-CH-0009"})
+		self.assertIn("TDS-CH-0009, which is not in this quarter", problems[0])
+
+	def test_over_drawing_a_challan_is_reported(self):
+		problems = self._mismatches({"tax_deducted": 6000})
+		self.assertEqual(len(problems), 1)
+		self.assertIn("12345", problems[0])
+		self.assertIn("5000", problems[0])
+		self.assertIn("6000", problems[0])
+
+	def test_earlier_returns_count_towards_the_challan(self):
+		# 3000 already utilised leaves 2000; drawing 4000 more over-draws by 2000.
+		problems = self._mismatches({"tax_deducted": 4000}, earlier=3000.0)
+		self.assertEqual(len(problems), 1)
+		self.assertIn("3000", problems[0])
+		self.assertIn("2000", problems[0])
+		self.assertEqual(self._mismatches({"tax_deducted": 2000}, earlier=3000.0), [])
+
+	def test_interest_and_fee_do_not_count_as_tax(self):
+		# deposit_amount carries interest/fee; deduction rows never do, so folding the
+		# gross deposit into the tax column would make the challan look over-drawn.
+		challan = _challan_row(interest=300, fee=200, deposit_amount=5500)
+		self.assertEqual(self._mismatches(challans=[challan]), [])
+		self.assertEqual(len(self._mismatches({"tax_deducted": 5500}, challans=[challan])), 1)
+
+
+TOKEN_NUMBER = "770000000000001"
+RECEIPT_NUMBER = "QWERTYUI"
+
+
+def _receipt_pdf() -> bytes:
+	"""A one-page receipt with the token and receipt numbers on one row, as Protean prints them."""
+	text = f"{TOKEN_NUMBER} MOCK DEDUCTOR {RECEIPT_NUMBER}"
+	stream = f"BT /F1 10 Tf 40 800 Td ({text}) Tj ET".encode()
+	objects = [
+		b"<< /Type /Catalog /Pages 2 0 R >>",
+		b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
+		+ b"/Resources << /Font << /F1 5 0 R >> >> >>",
+		b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream),
+		b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	]
+	pdf = b"%PDF-1.4\n"
+	offsets = []
+	for number, body in enumerate(objects, 1):
+		offsets.append(len(pdf))
+		pdf += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+	xref = len(pdf)
+	pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+	pdf += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+	pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+	return pdf
+
+
+def _zip(**files):
+	buffer = io.BytesIO()
+	with zipfile.ZipFile(buffer, "w") as zf:
+		for name, content in files.items():
+			zf.writestr(name.replace("__", "."), content)
+	return buffer.getvalue()
+
+
+class _ReturnTestCase(_APITestCase):
+	"""A real TDS Return for Q2 of TY 2026-27, with one challan and one deduction."""
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.savepoint("tds_test")
+		self.addCleanup(lambda: frappe.db.rollback(save_point="tds_test"))
+		self.enterContext(patch.object(frappe.db, "commit"))
+
+		self.company = "_Test Company"
+		frappe.db.set_value("Company", self.company, {"tan": TAN, "tax_id": "AAACA1234Z"})
+		self.year = "2026-2027"
+		if not frappe.db.exists("Fiscal Year", self.year):
+			frappe.get_doc(
+				doctype="Fiscal Year",
+				name=self.year,
+				year=self.year,
+				year_start_date="2026-04-01",
+				year_end_date="2027-03-31",
+			).db_insert()
+		self.challan = frappe.get_doc(
+			doctype="TDS Challan",
+			company=self.company,
+			financial_year=self.year,
+			quarter="Q2",
+			challan_date="2026-08-07",
+			bsr_code="0510016",
+			challan_serial_no="05445",
+			deposit_amount=5000,
+			tds_amount=5000,
+		).insert()
+		self.challan.submit()
+		self.employee = make_employee("tds-return@example.com", company=self.company)
+		self.doc = self._new_return()
+		self.log = {"reference_doctype": "TDS Return", "reference_name": self.doc.name}
+
+	def _new_return(self, **values):
+		fields = _return({"challan": self.challan.name, "employee": self.employee})
+		return frappe.get_doc(
+			{
+				"doctype": "TDS Return",
+				**fields,
+				"company": self.company,
+				"financial_year": self.year,
+				**values,
+			}
+		).insert()
+
+	def _run(self, step):
+		filing._check_precondition(self.doc.reload(), step)
+		filing.run_step(self.doc.name, step)
+		self.doc.reload()
+
+	def _poll(self):
+		filing.poll_return(self.doc.name)
+		self.doc.reload()
+
+	def _open(self, step, status="created", minutes_ago=0):
+		"""The return with a job already running."""
+		filing.start_job(self.doc, step, {"job_id": "a" * 32, "status": status})
+		self.doc.filing_actions[-1].db_set(
+			"creation_time", add_to_date(now_datetime(), minutes=-minutes_ago), update_modified=False
+		)
+		self.doc.reload()
+
+	def _attachment(self, fieldname):
+		return filing._read_attachment(self.doc.get(fieldname))
+
+
+class TestFilingSteps(_ReturnTestCase):
+	def test_validate(self):
+		api = self.use_api(_created("json"), files={})
+		with patch.object(filing, "today", return_value="2026-10-15"):
+			self._run("validate")
+		self.assertEqual(self.doc.filing_status, "Validating")
+		call = api.calls[0]
+		self.assertEqual((call.method, call.path), ("POST", "defaults-check/jobs"))
+		self.assertEqual(
+			{k: v for k, v in call.body.items() if k != "idempotency_key"},
+			{"tan": TAN, "form": "138", "quarter": "Q2", "tax_year": "TY 2026-27"},
+		)
+		body = json.loads(api.uploads["upload-json"])
+		self.assertEqual(_schema_errors(body, SCHEMA["$defs"]["defaults_138"]), [])
+		self.assertEqual(self._attachment("sheet_json_file"), api.uploads["upload-json"])
+
+		report = {
+			"summary": {"total": 80.0},
+			"lines": [
+				{"kind": "late_payment", "amount": 75.0, "path": "$.challans[0].entries[0]"},
+				{"kind": "insufficient_balance", "amount": 5.0, "path": "$.challans[0]"},
+				{"kind": "late_filing_fee", "amount": 0.5, "path": None},
+			],
+			"not_assessed": [],
+		}
+		api = self.use_api(
+			_job("succeeded", output_url=SIGNED_URL.format("defaults_check.json")),
+			files={"defaults_check.json": json.dumps(report).encode()},
+		)
+		self._poll()
+		self.assertEqual((api.calls[0].method, api.calls[0].path), ("GET", f"defaults-check/jobs/{'a' * 32}"))
+		self.assertEqual(self.doc.filing_status, "Validated")
+		self.assertEqual(
+			[issue["message"] for issue in json.loads(self.doc.validation_issues)],
+			[
+				"Potential notices add up to 80.0 after rounding.",
+				f"{self.doc.deductees[0].employee_name}, 2026-07-31: Interest: tax was deposited late: 75.0 (challan 05445)",
+				"The challan has too little balance: 5.0 (challan 05445)",
+				"Late filing fee: 0.5",
+			],
+		)
+
+	def test_validate_during_the_quarter_computes_to_its_end(self):
+		api = self.use_api(_created("json"))
+		with patch.object(filing, "today", return_value="2026-08-15"):
+			self._run("validate")
+		self.assertEqual(api.calls[0].body["as_of"], "2026-09-30")
+
+	def test_a_clean_check_says_so(self):
+		self.assertEqual(filing.notice_messages({"lines": [], "summary": {"total": 0}}, {}), [])
+
+	def test_generate_txt_clears_only_what_was_made_from_the_old_one(self):
+		self.doc.db_set(
+			{
+				"filing_status": "Validated",
+				"csi_file": "/private/files/x.csi",
+				"fvu_file": "/private/files/x.zip",
+				"form_27a": "/private/files/x.pdf",
+			}
+		)
+		api = self.use_api(_created("json"))
+		self._run("generate_txt")
+		self.assertEqual(api.calls[0].path, "txt/jobs")
+		body = json.loads(api.uploads["upload-json"])
+		self.assertEqual(_schema_errors(body, SCHEMA["$defs"]["statement_138"]), [])
+
+		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("s.txt")), files={"s.txt": b"1^FH^\r\n"})
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "TXT Generated")
+		self.assertEqual(self._attachment("txt_file"), b"1^FH^\r\n")
+		self.assertIsNone(self.doc.fvu_file)
+		self.assertIsNone(self.doc.form_27a)
+		# The CSI does not depend on the TXT, and getting it again takes an OTP.
+		self.assertEqual(self.doc.csi_file, "/private/files/x.csi")
+
+	def test_generate_fvu(self):
+		filing._attach(self.doc, "txt_file", "s.txt", b"TXT")
+		self.assertRaisesRegex(
+			frappe.ValidationError, "CSI", filing._check_precondition, self.doc, "generate_fvu"
+		)
+		filing._attach(self.doc, "csi_file", "s.csi", b"CSI")
+
+		api = self.use_api(_created("txt", "csi"))
+		self._run("generate_fvu")
+		self.assertEqual(api.calls[0].path, "fvu/jobs")
+		self.assertEqual(api.calls[0].body["filing_type"], "regular")
+		self.assertEqual(api.uploads, {"upload-txt": b"TXT", "upload-csi": b"CSI"})
+
+		output = _zip(**{"138RQ2__fvu": "FVU", "Form27A__pdf": _receipt_pdf(), "errors__json": "[]"})
+		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("o.zip")), files={"o.zip": output})
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "FVU Generated")
+		self.assertEqual(self._attachment("fvu_file"), output)
+		self.assertTrue(self._attachment("form_27a").startswith(b"%PDF"))
+
+	def test_fvu_errors_are_shown_with_the_report_attached(self):
+		self._open("generate_fvu", "running")
+		errors = [{"code": "T-FV-3057", "field": "PAN of deductee", "message": "Invalid PAN"}]
+		self.use_api(
+			_job(
+				"failed",
+				error={"code": "validation_failed", "message": "FVU found 1 error(s)."},
+				output_url=SIGNED_URL.format("output.zip"),
+			),
+			files={"output.zip": _zip(errors__json=json.dumps(errors))},
+		)
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		message = self.doc.filing_actions[-1].message
+		self.assertIn("FVU found 1 error(s). T-FV-3057 PAN of deductee Invalid PAN", message)
+		self.assertIn(f"{self.doc.name}-generate_fvu-report.zip", message)
+		self.assertTrue(
+			frappe.db.exists("File", {"attached_to_name": self.doc.name, "file_name": ("like", "%report%")})
+		)
+
+	def test_a_refused_step_is_recorded_as_failed(self):
+		self.use_api(_refused(400, "validation", "tan is not a TAN."))
+		with self.assertRaises(TDSAPIError), patch.object(frappe, "log_error"):
+			filing.run_step(self.doc.name, "validate")
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertEqual(self.doc.filing_actions[-1].message, "tan is not a TAN.")
+
+	def test_a_job_that_takes_no_files_is_not_used(self):
+		self.use_api(_job("succeeded"))
+		with self.assertRaises(frappe.ValidationError), patch.object(frappe, "log_error"):
+			filing.run_step(self.doc.name, "validate")
+		self.assertIn("Run Validate again", self.doc.reload().filing_actions[-1].message)
+
+	def test_idempotency_key_is_new_for_each_attempt_and_site(self):
+		key = filing.idempotency_key(self.doc, "validate")
+		self.assertRegex(key, r"^[0-9a-f]{32}$")
+		self.assertEqual(filing.idempotency_key(self.doc, "validate"), key)
+		self.assertNotEqual(filing.idempotency_key(self.doc, "generate_txt"), key)
+		with patch.object(filing, "get_encryption_key", return_value="another-site"):
+			self.assertNotEqual(filing.idempotency_key(self.doc, "validate"), key)
+		self.doc.add_action("Validate", "failed", save=False)
+		self.assertNotEqual(filing.idempotency_key(self.doc, "validate"), key)
+
+
+class TestPolling(_ReturnTestCase):
+	def test_submitted_return_or_one_without_a_job_is_not_polled(self):
+		api = self.use_api()
+		self._poll()
+		self._open("generate_txt")
+		self.doc.db_set("docstatus", 1)
+		self._poll()
+		self.assertEqual(api.calls, [])
+
+	def test_a_running_job_shows_its_status_and_note(self):
+		self._open("generate_fvu")
+		self.use_api(_job("waiting", error={"code": "csi_newer", "message": "Waiting for a newer FVU."}))
+		self._poll()
+		row = self.doc.filing_actions[-1]
+		self.assertEqual((row.status, row.message), ("waiting", "Waiting for a newer FVU."))
+		self.assertEqual(self.doc.filing_status, "Generating FVU")
+
+	def test_deadlines(self):
+		for status, minutes, given_up in (
+			("created", 15, False),
+			("created", 25, True),
+			("running", 170, False),
+			("running", 190, True),
+			("waiting", 23 * 60, False),
+			("waiting", 26 * 60, True),
+		):
+			self.doc.set("filing_actions", [])
+			self._open("generate_fvu", status, minutes_ago=minutes)
+			self.use_api(_job(status))
+			self._poll()
+			expected = "Failed" if given_up else "Generating FVU"
+			self.assertEqual(self.doc.filing_status, expected, (status, minutes))
+			self.assertEqual(self.doc.get_open_job() is None, given_up, (status, minutes))
+
+	def test_an_outage_leaves_the_job_open(self):
+		self._open("generate_txt", "running")
+		self.use_api(*[_response(503)] * 3)
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Generating TXT")
+		self.assertTrue(self.doc.get_open_job())
+
+	def test_a_job_the_api_does_not_know_is_closed(self):
+		self._open("generate_txt", "running")
+		self.use_api(_refused(404, "not_found", "No such job."))
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertIn("Run Generate TXT again", self.doc.filing_actions[-1].message)
+		self.assertIsNone(self.doc.get_open_job())
+
+	def test_an_expired_result_url_is_tried_again(self):
+		self._open("generate_txt", "running")
+		with patch.object(_FakeAPI, "get", return_value=_response(503)):
+			self.use_api(_job("succeeded", output_url=SIGNED_URL.format("s.txt")))
+			self._poll()
+		self.assertTrue(self.doc.get_open_job())
+
+	def test_a_result_that_cannot_be_saved_closes_the_job(self):
+		self._open("generate_txt", "running")
+		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("gone.txt")))
+		with patch.object(frappe, "log_error"):
+			self._poll()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertEqual(self.doc.filing_actions[-2].status, "failed")
+		self.assertIn("404", self.doc.filing_actions[-1].message)
+		self.assertNotIn("secret-signature", self.doc.filing_actions[-1].message)
+
+	def test_a_job_closed_meanwhile_is_left_alone(self):
+		self._open("generate_txt", "running")
+		filing.apply_job(self.doc.name, None, {"job_id": "b" * 32, "status": "failed"})
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Generating TXT")
+
+
+class TestUnsupportedReturns(IntegrationTestCase):
+	def _refusal(self, **values):
+		doc = _supported_return()
+		doc.update(values)
+		return filing.unsupported_reason(doc)
+
+	def test_what_is_not_supported_yet(self):
+		self.assertIsNone(self._refusal())
+		self.assertIn("Q4", self._refusal(quarter="Q4"))
+		self.assertIn("Revised", self._refusal(return_type="Revised"))
+		self.assertIn("1 April 2026", self._refusal(financial_year="2025-2026"))
+
+	def test_every_step_refuses_before_a_call(self):
+		doc = _supported_return(docstatus=0, name="TDS-RET-X")
+		doc.quarter = "Q4"
+		with patch.object(frappe, "get_doc", return_value=doc), patch.object(filing, "TDSClient") as client:
+			for step in ("validate", "generate_txt", "generate_fvu"):
+				self.assertRaisesRegex(frappe.ValidationError, "Q4", filing.enqueue_step, doc.name, step)
+			self.assertRaisesRegex(frappe.ValidationError, "Q4", filing.skip_validation, doc.name, "why")
+			self.assertRaisesRegex(frappe.ValidationError, "Q4", efile.start, doc.name, "password")
+		client.assert_not_called()
+
+
+class TestEFile(_ReturnTestCase):
+	METHODS = ("aadhaar_otp", "bank_evc")
+
+	def setUp(self):
+		super().setUp()
+		self.doc.add_action("Generate FVU", "succeeded", job_id="f" * 32, save=False)
+		self.doc.filing_status = "FVU Generated"
+		self.doc.save()
+		filing._attach(self.doc, "fvu_file", "o.zip", _zip(**{"138RQ2__fvu": "FVU"}))
+
+	def _start(self, **args):
+		result = efile.start(self.doc.name, "portal-password", **args)
+		self.doc.reload()
+		return result
+
+	def _ready(self):
+		self._open("e_file", "ready")
+
+	def _awaiting_code(self, **data):
+		self._ready()
+		self.use_api(_job("awaiting_code", method="aadhaar_otp", code_sent=True, attempts_left=5, **data))
+		return efile.send_code(self.doc.name, "aadhaar_otp")
+
+	def test_whole_flow(self):
+		api = self.use_api(_job("preparing"))
+		self.assertEqual(self._start(), {"status": "preparing"})
+		self.assertEqual(self.doc.filing_status, "Filing")
+		body = {k: v for k, v in api.calls[0].body.items() if k != "idempotency_key"}
+		self.assertEqual(api.calls[0].path, "efile/jobs")
+		self.assertEqual(
+			body,
+			{
+				"tan": TAN,
+				"form": "138",
+				"quarter": "Q2",
+				"tax_year": "TY 2026-27",
+				"password": "portal-password",
+				"end_other_session": False,
+				"fvu_job_id": "f" * 32,
+			},
+		)
+		self.assertEqual(api.uploads, {})
+
+		self.use_api(_job("ready", available_methods=self.METHODS, session_expires_at="2026-10-31T10:30:00Z"))
+		job = efile.get_status(self.doc.name)
+		self.assertEqual((job["status"], job["available_methods"]), ("ready", list(self.METHODS)))
+
+		api = self.use_api(
+			_job("awaiting_code", method="bank_evc", masked_mobile="******3210", attempts_left=5)
+		)
+		job = efile.send_code(self.doc.name, "bank_evc")
+		self.assertEqual((job["status"], job["masked_mobile"]), ("awaiting_code", "******3210"))
+		self.assertEqual(api.calls[0].path, f"efile/jobs/{'a' * 32}/verification")
+		self.assertEqual(api.calls[0].body, {"method": "bank_evc"})
+
+		api = self.use_api(
+			_ok(
+				{
+					"job_id": "a" * 32,
+					"status": "succeeded",
+					"acknowledgement_number": TOKEN_NUMBER,
+					"filed_at": "2026-10-31T10:00:00Z",
+				},
+				201,
+			)
+		)
+		with patch.object(filing.telemetry, "on_filing_step_finished") as finished:
+			job = efile.verify(self.doc.name, " 918273 ")
+		self.assertEqual(job["acknowledgement_number"], TOKEN_NUMBER)
+		self.assertEqual(api.calls[0].path, f"efile/jobs/{'a' * 32}/verify")
+		self.assertEqual(api.calls[0].body, {"code": "918273"})
+		finished.assert_called_once()
+
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filed")
+		self.assertEqual(self.doc.token_number, TOKEN_NUMBER)
+		self.assertEqual(self.doc.filing_date, filing.system_datetime("2026-10-31T10:00:00Z"))
+		self.assertIsNone(self.doc.acknowledgement_number, "it is only on the receipt")
+		self.assertIsNone(self.doc.get_open_job())
+		self.doc.submit()
+
+	def test_password_and_code_are_not_stored_or_logged(self):
+		self.use_api(_job("preparing"))
+		self._start()
+		self._awaiting_code()
+		self.use_api(
+			_job("awaiting_code", attempts_left=4, error={"code": "code_invalid", "message": "Wrong."})
+		)
+		efile.verify(self.doc.name, "918273")
+
+		requests_log = frappe.get_all("Integration Request", filters=self._reference(), fields=["*"])
+		self.assertTrue(requests_log)
+		stored = json.dumps([requests_log, self.doc.reload().as_dict()], default=str)
+		self.assertNotIn("portal-password", stored)
+		self.assertNotIn("918273", stored)
+
+	def _reference(self):
+		return {"reference_doctype": "TDS Return", "reference_docname": self.doc.name}
+
+	def test_codes_are_dropped_from_the_request_values(self):
+		self._awaiting_code()
+		self.use_api(_job("awaiting_code", attempts_left=4))
+		with patch.dict(frappe.form_dict, {"return_name": self.doc.name, "code": "918273"}):
+			efile.verify(self.doc.name, "918273")
+			self.assertNotIn("code", frappe.form_dict)
+
+		with patch.dict(frappe.form_dict, {"method": "submit_csi_otp", "args": '{"otp": "918273"}'}):
+			self.assertRaises(frappe.ValidationError, self.doc.submit_csi_otp, "918273")
+			self.assertNotIn("args", frappe.form_dict)
+
+	def test_a_repeated_start_that_gets_an_ended_job_can_be_started_afresh(self):
+		error = {"code": "password_invalid", "message": "The password is wrong."}
+		self.use_api(_job("failed", error=error))
+		first = filing.idempotency_key(self.doc, "e_file")
+		self.assertEqual(self._start()["error"], error)
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertEqual(self.doc.filing_actions[-1].status, "Failed")
+		self.assertNotEqual(filing.idempotency_key(self.doc, "e_file"), first)
+
+	def test_an_expired_fvu_is_uploaded_from_the_return(self):
+		created = _ok({"job_id": "a" * 32, "status": "created", "upload_url": SIGNED_URL.format("fvu")}, 201)
+		api = self.use_api(created)
+		self._start()
+		self.assertEqual(api.uploads, {"fvu": b"FVU"})
+		self.assertEqual(self.doc.filing_actions[-1].job_id, "a" * 32)
+
+	def test_an_fvu_job_of_the_old_api_is_not_sent(self):
+		self.doc.filing_actions[-1].db_set("job_id", "in.co.example.jobs.1234")
+		self.doc.reload()
+		self.assertIsNone(efile._fvu_job_id(self.doc))
+
+	def test_wrong_code_leaves_the_job_open_for_another_try(self):
+		self._awaiting_code()
+		error = {"code": "code_invalid", "message": "The code is wrong."}
+		self.use_api(_job("awaiting_code", attempts_left=4, error=error))
+		job = efile.verify(self.doc.name, "000000")
+		self.assertEqual((job["attempts_left"], job["error"]), (4, error))
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filing")
+
+	def test_expired_code_goes_back_to_the_choice_of_method(self):
+		self._awaiting_code()
+		error = {"code": "code_expired", "message": "The code expired."}
+		self.use_api(_job("ready", available_methods=self.METHODS, error=error))
+		self.assertEqual(efile.verify(self.doc.name, "000000")["status"], "ready")
+
+	def test_a_lost_answer_reads_the_job_and_never_submits_twice(self):
+		self._awaiting_code()
+		succeeded = _job("succeeded", acknowledgement_number=TOKEN_NUMBER, filed_at="2026-10-31T10:00:00Z")
+		for lost in (
+			requests.ReadTimeout("timed out"),
+			_refused(409, "verify_in_progress", "Still running."),
+		):
+			api = self.use_api(lost, _job("awaiting_code"))
+			efile.verify(self.doc.name, "918273")
+			self.assertEqual([call.method for call in api.calls], ["POST", "GET"])
+
+		self.use_api(requests.ReadTimeout("timed out"), succeeded)
+		self.assertEqual(efile.verify(self.doc.name, "918273")["status"], "succeeded")
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filed")
+
+	def test_the_scheduled_poll_finishes_a_filing_too(self):
+		self._awaiting_code()
+		self.use_api(_job("succeeded", acknowledgement_number=TOKEN_NUMBER, filed_at="2026-10-31T10:00:00Z"))
+		self._poll()
+		self.assertEqual((self.doc.filing_status, self.doc.token_number), ("Filed", TOKEN_NUMBER))
+
+	def test_unconfirmed_submit_is_not_filed_again_by_itself(self):
+		self._awaiting_code()
+		error = {"code": "submit_unconfirmed", "message": "The portal did not answer the submit."}
+		self.use_api(_job("failed", error=error))
+		self.assertEqual(efile.verify(self.doc.name, "918273")["error"]["code"], "submit_unconfirmed")
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertTrue(efile.is_unconfirmed(self.doc))
+		self.assertIn("check the filed forms", self.doc.filing_actions[-1].message)
+
+		api = self.use_api()
+		self.assertRaisesRegex(frappe.ValidationError, "may have filed", self._start)
+		self.assertEqual(api.calls, [])
+
+		self.use_api(_job("preparing"))
+		self._start(confirmed_not_filed=True)
+		self.assertEqual(self.doc.filing_status, "Filing")
+
+	def test_a_filing_found_on_the_portal_is_recorded_by_hand(self):
+		args = (self.doc.name, TOKEN_NUMBER, "2026-10-31 15:30:00")
+		self.assertRaises(frappe.ValidationError, efile.record_filing, *args)
+
+		self._open("e_file", "awaiting_code", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
+		self.use_api(_refused(404, "not_found", "No such job."))
+		self._poll()
+		self.assertTrue(efile.is_unconfirmed(self.doc))
+		self.assertRaises(frappe.ValidationError, efile.record_filing, self.doc.name, "123", args[2])
+		efile.record_filing(*args)
+		self.doc.reload()
+		self.assertEqual((self.doc.filing_status, self.doc.token_number), ("Filed", TOKEN_NUMBER))
+		self.assertFalse(efile.is_unconfirmed(self.doc))
+
+	def test_other_failures_can_be_tried_again(self):
+		for code in ("password_invalid", "session_active", "session_lost", "dsc_required"):
+			self._open("e_file", "preparing")
+			self.use_api(_job("failed", error={"code": code, "message": f"Failed: {code}."}))
+			self.assertEqual(efile.get_status(self.doc.name)["error"]["code"], code)
+			self.doc.reload()
+			self.assertEqual(self.doc.filing_status, "Failed")
+			self.assertEqual(self.doc.filing_actions[-1].message, f"Failed: {code}.")
+			self.assertFalse(efile.is_unconfirmed(self.doc))
+			filing._check_precondition(self.doc, "e_file")
+
+	def test_ending_the_other_session_is_asked_for(self):
+		api = self.use_api(_job("preparing"))
+		self._start(end_other_session=1)
+		self.assertIs(api.calls[0].body["end_other_session"], True)
+
+	def test_cancel(self):
+		self._ready()
+		api = self.use_api(_job("failed", error={"code": "cancelled", "message": "Cancelled by the client."}))
+		efile.cancel(self.doc.name)
+		self.assertEqual((api.calls[0].method, api.calls[0].path), ("DELETE", f"efile/jobs/{'a' * 32}"))
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "FVU Generated")
+		self.assertIsNone(self.doc.get_open_job())
+
+	def test_a_refused_method_is_shown(self):
+		self._ready()
+		self.use_api(_refused(409, "method_unavailable", "Choose another method."))
+		self.assertRaisesRegex(TDSAPIError, "another method", efile.send_code, self.doc.name, "demat_evc")
+
+	def test_write_access_is_needed(self):
+		with self.set_user("Guest"):
+			for call, args in (
+				(efile.start, ("password",)),
+				(efile.get_status, ()),
+				(efile.send_code, ("aadhaar_otp",)),
+				(efile.verify, ("1",)),
+				(efile.cancel, ()),
+				(efile.record_filing, (TOKEN_NUMBER, "2026-10-31")),
+			):
+				self.assertRaises(frappe.PermissionError, call, self.doc.name, *args)
+
+
+class TestReceipt(_ReturnTestCase):
+	def test_receipt_number_is_read_from_the_token_row(self):
+		pdf = _receipt_pdf()
+		self.assertEqual(filing.receipt_number_from_pdf(pdf, TOKEN_NUMBER), RECEIPT_NUMBER)
+		self.assertIsNone(filing.receipt_number_from_pdf(pdf, "999999999999999"))
+		self.assertIsNone(filing.receipt_number_from_pdf(pdf, None))
+		self.assertIsNone(filing.receipt_number_from_pdf(b"not a pdf", TOKEN_NUMBER))
+
+	def test_receipt_attached_after_submit_fills_the_number(self):
+		self.doc.db_set({"filing_status": "Filed", "token_number": TOKEN_NUMBER})
+		self.doc.submit()
+		saved = filing.save_file("receipt.pdf", _receipt_pdf(), "TDS Return", self.doc.name, is_private=1)
+		self.doc.receipt_file = saved.file_url
+		self.doc.save()
+		self.assertEqual(self.doc.acknowledgement_number, RECEIPT_NUMBER)
+
+	def test_next_quarter_quotes_the_token_number(self):
+		self.assertIsNone(
+			self._new_return(quarter="Q3", previous_receipt_number=None).previous_receipt_number
+		)
+		frappe.db.delete("TDS Return", {"quarter": "Q3"})
+		self.doc.db_set({"filing_status": "Filed", "token_number": TOKEN_NUMBER})
+		following = self._new_return(quarter="Q3", previous_receipt_number=None)
+		self.assertEqual(following.previous_receipt_number, TOKEN_NUMBER)
+
+
+class TestReturnActions(_ReturnTestCase):
+	"""The return's own buttons for the CSI and for challans."""
+
+	def test_csi_download(self):
+		self.use_api(_ok({"request_id": "R1", "status": "otp_sent"}, 201))
+		self.doc.request_csi_otp("9876543210", "CSI for the Q2 TDS return")
+		self.doc.reload()
+
+		wrong = {"code": "otp_invalid", "message": "Wrong OTP."}
+		self.use_api(_ok({"request_id": "R1", "status": "otp_sent", "attempts_left": 4, "error": wrong}))
+		self.assertEqual(self.doc.submit_csi_otp("000000"), {"message": "Wrong OTP.", "attempts_left": 4})
+		self.assertEqual(self.doc.csi_reference_id, "R1")
+
+		content = f"8^{TAN}^ACME^9.5^2.191^1.2^1\nae77f2\n".encode()
+		api = self.use_api(
+			_ok({"request_id": "R1", "status": "succeeded", "output_url": SIGNED_URL.format("x.csi")}, 201),
+			files={"x.csi": content},
+		)
+		self.assertTrue(self.doc.submit_csi_otp("123456")["csi_file"])
+		self.assertEqual(api.calls[0].path, "csi/requests/R1/verify")
+		self.assertEqual(self._attachment("csi_file"), content)
+		self.assertIsNone(self.doc.csi_reference_id)
+
+	def test_a_failed_csi_request_leaves_no_attempts(self):
+		self.doc.db_set("csi_reference_id", "R1")
+		expired = {"code": "otp_expired", "message": "The OTP expired."}
+		self.use_api(_ok({"request_id": "R1", "status": "failed", "error": expired, "attempts_left": 0}))
+		self.assertEqual(self.doc.submit_csi_otp("1"), {"message": "The OTP expired.", "attempts_left": 0})
+
+	def test_check_and_import_challans(self):
+		self.addCleanup(challans.forget_traces_password, TAN)
+		self.assertTrue(self.doc.check_challans_on_traces()["credentials_required"])
+		challans.set_traces_password(self.company, "traces-password")
+
+		recorded = {**TRACES_CHALLAN, "deposit_date": "2026-08-07", "amount": 5000.0}
+		new = {**TRACES_CHALLAN, "challan_serial": "09470"}
+		self.use_api(_ok({"challans": [recorded, new], "total": 2}))
+		result = self.doc.check_challans_on_traces()
+		self.assertEqual([c["name"] for c in result["recorded"]], [self.challan.name])
+		self.assertEqual([c["challan_serial"] for c in result["unrecorded"]], ["09470"])
+		self.challan.reload()
+		self.assertEqual((self.challan.traces_status, self.challan.traces_amount), ("UNCLAIMED", 5000))
+
+		self.use_api(_ok({"challans": [recorded, new], "total": 2}))
+		created = self.doc.import_traces_challans(result["unrecorded"])
+		self.assertEqual(frappe.db.get_value("TDS Challan", created, "challan_serial_no"), "09470")
+
+		challans.forget_traces_password(TAN)
+		self.assertRaisesRegex(
+			frappe.ValidationError, "login has ended", self.doc.import_traces_challans, result["unrecorded"]
+		)
+
+	def test_check_one_challan(self):
+		challans.keep_traces_password(TAN, "traces-password")
+		self.addCleanup(challans.forget_traces_password, TAN)
+		self.use_api(_ok({"challan": {**TRACES_CHALLAN, "amount": 5000.0}}))
+		self.assertEqual(self.challan.check_on_traces(), {"status": "UNCLAIMED", "amount_matches": True})
+		self.use_api(_ok({"challan": None}))
+		self.assertEqual(self.challan.check_on_traces()["status"], challans.NOT_FOUND)
+
+
+class TestMockMode(_ReturnTestCase):
+	def test_whole_flow_runs_without_the_api(self):
+		self.enterContext(patch.dict(frappe.conf, {"tds_api_mock": 1, "ic_api_secret": None}))
+		api = self.use_api()
+		self.doc.request_csi_otp("9876543210", "CSI for the Q2 TDS return")
+		self.assertTrue(self.doc.submit_csi_otp("123456")["csi_file"])
+		for step in ("validate", "generate_txt", "generate_fvu"):
+			self._run(step)
+			self._poll()
+			self.assertEqual(self.doc.filing_status, filing.STEP_SPECS[step]["done"])
+
+		self.assertEqual(efile.start(self.doc.name, "password")["status"], "ready")
+		self.assertEqual(efile.send_code(self.doc.name, "aadhaar_otp")["status"], "awaiting_code")
+		efile.verify(self.doc.name, "123456")
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filed")
+		self.assertEqual(self.doc.token_number, mock_api.MOCK_TOKEN_NUMBER)
+		self.assertEqual(api.calls, [])
+
+	def test_mock_traces_mirrors_recorded_challans(self):
+		self.enterContext(patch.dict(frappe.conf, {"tds_api_mock": 1}))
+		challans.keep_traces_password(TAN, "any")
+		self.addCleanup(challans.forget_traces_password, TAN)
+		result = self.doc.check_challans_on_traces()
+		self.assertEqual(result["recorded"][0]["traces_amount"], 5000)
+		self.assertEqual([c["challan_serial"] for c in result["unrecorded"]], ["99999"])
+		self.assertEqual(self.challan.check_on_traces()["status"], "UNCLAIMED")
+
+
+class TestZipHandling(IntegrationTestCase):
+	def test_member_is_found_by_its_suffix(self):
+		content = _zip(**{"138RQ2__fvu": "FVU"})
+		self.assertEqual(filing._extract_from_zip(content, ".fvu"), b"FVU")
+		self.assertIsNone(filing._extract_from_zip(content, ".pdf"))
+		self.assertIsNone(filing._extract_from_zip(b"not-a-zip", ".fvu"))
 
 
 class TestAddressAndContactMapping(IntegrationTestCase):
@@ -1202,60 +1692,6 @@ class TestAddressAndContactMapping(IntegrationTestCase):
 		for link_field, mapping in self._map().items():
 			targets = list(mapping.values())
 			self.assertEqual(len(targets), len(set(targets)), f"{link_field} maps twice")
-
-	# Schema column -> unprefixed field on the return. form24q and form138 name the
-	# same address parts differently, so both vocabularies are spelled out.
-	SCHEMA_KEY_TO_FIELD: ClassVar[dict[str, str]] = {
-		"flat_door_block_number": "flat_door_block_number",
-		"road_street_block_sector": "road_street",
-		"street": "road_street",
-		"area_locality": "area_locality",
-		"area": "area_locality",
-		"district": "district",
-		"city": "district",
-		"state": "state",
-		"postal_code": "postal_code",
-		"country": "country",
-		"email": "email",
-		"contact_number": "contact_number",
-		"mobile": "contact_number",
-		"designation": "designation",
-		"name": "name",
-	}
-
-	# No Address or Contact record carries these; they stay manual entries. The
-	# deductor's legal name comes from the return (or the Company), not an Address —
-	# but the responsible person's name does come from their Contact.
-	MANUAL_KEYS: ClassVar[dict[str, set[str]]] = {
-		"payer_list": {
-			"tan",
-			"pan",
-			"name",
-			"branch",
-			"post_office",
-			"deductor_type",
-			"gstin",
-			"contact_country_code",
-		},
-		"responsible_person_list": {"pan", "post_office", "contact_country_code"},
-	}
-
-	def test_mandatory_payer_fields_are_covered(self):
-		"""Everything the schema demands is either pulled from a link, or knowingly manual."""
-		mapped = {target for mapping in self._map().values() for target in mapping.values()}
-
-		for workbook in ("form138_workbook", "form24q_workbook"):
-			for block in ("payer_list", "responsible_person_list"):
-				prefixes = ("deductor_",) if block == "payer_list" else ("rp_", "responsible_person_")
-				for key in sheet_json.mandatory_payer_fields(workbook, block):
-					if key in self.MANUAL_KEYS[block]:
-						continue
-					suffix = self.SCHEMA_KEY_TO_FIELD.get(key, key)
-					candidates = {f"{prefix}{suffix}" for prefix in prefixes}
-					self.assertTrue(
-						candidates & mapped,
-						f"{workbook}/{block}/{key} is neither mapped nor listed as manual",
-					)
 
 
 class TestChallanMonthMapping(IntegrationTestCase):
@@ -1312,661 +1748,13 @@ class TestChallanMonthMapping(IntegrationTestCase):
 		self.assertIsNone(sole)
 
 
-class TestSheetJsonWorkbook(IntegrationTestCase):
-	"""The uploaded payload must satisfy Sandbox's published workbook schemas.
-
-	A malformed workbook is what produced "TAN mismatch" from the TXT job, so the
-	output is validated against the vendored schemas rather than eyeballed.
-	"""
-
-	@staticmethod
-	def _schema(name):
-		path = os.path.join(os.path.dirname(sheet_json.__file__), "schemas", f"{name}.schema.json")
-		with open(path) as f:
-			return json.load(f)
-
-	def _validate(self, book, name):
-		errors = validate_workbook(book, self._schema(name))
-		if errors:
-			self.fail(f"{name}: " + "; ".join(errors[:5]))
-
-	def _doc(self, quarter="Q1", financial_year="2026-2027"):
-		deductee = frappe._dict(
-			employee="EMP-0001",
-			employee_name="Priya Patel",
-			pan="XXXPX5678A",
-			month="April",
-			date_of_payment="2026-04-30",
-			date_of_deduction="2026-04-30",
-			amount_paid=100000,
-			tax_deducted=5000,
-			challan="TDS-CH-0001",
-			opting_new_regime=1,
-			employee_category="general",
-			is_pan_operative=1,
-			surcharge=0,
-			health_and_education_cess=0,
-			tax_deposited=5000,
-			reason_for_lower_deduction=None,
-			certificate_number=None,
-		)
-		return frappe._dict(
-			company="ACME",
-			financial_year=financial_year,
-			quarter=quarter,
-			tan="MUMW03366G",
-			pan="AAACA1234Z",
-			deductor_name="ACME PRIVATE LIMITED",
-			deductor_branch="HO",
-			deductor_gstin="24AAACA1234Z1ZP",
-			deductor_type_code="K - Company",
-			deductor_email="tds@acme.test",
-			deductor_contact_country_code="91",
-			deductor_contact_number="9876543210",
-			deductor_flat_door_block_number="A-901",
-			deductor_post_office="NAVRANGPURA",
-			deductor_road_street="RELIEF ROAD",
-			deductor_area_locality="CBD",
-			deductor_district="AHMEDABAD",
-			deductor_state="GUJARAT",
-			deductor_postal_code="380001",
-			deductor_country="INDIA",
-			government_state_code=None,
-			ministry_code=None,
-			ministry_name_other=None,
-			account_office_identification_number=None,
-			responsible_person_name="Tony Stark",
-			responsible_person_pan="DKLPT3483J",
-			responsible_person_designation="MANAGER",
-			rp_email=None,
-			rp_contact_country_code=None,
-			rp_contact_number=None,
-			rp_flat_door_block_number=None,
-			rp_post_office=None,
-			rp_road_street=None,
-			rp_area_locality=None,
-			rp_district=None,
-			rp_state=None,
-			rp_postal_code=None,
-			rp_country=None,
-			deductees=[deductee],
-		)
-
-	def _build(self, workbook, **kw):
-		challan = frappe._dict(
-			name="TDS-CH-0001",
-			challan_serial_no="12345",
-			bsr_code="1234567",
-			challan_date="2026-06-07",
-			tds_amount=5000,
-			surcharge_amount=0,
-			education_cess=0,
-			interest=0,
-			fee=0,
-			others=0,
-			deposit_amount=5000,
-		)
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[challan]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=("12345", "1234567")),
-			patch.object(sheet_json, "_salary_annexure", return_value=[]),
-			patch.object(sheet_json, "previously_utilised", return_value=0.0),
-		):
-			return sheet_json.build_sheet_json(self._doc(**kw), workbook)
-
-	def test_form138_matches_published_schema(self):
-		self._validate(self._build("form138_workbook"), "form138_workbook")
-
-	def test_form24q_matches_published_schema(self):
-		self._validate(self._build("form24q_workbook"), "form24q_workbook")
-
-	def test_form24q_q4_with_annexure_matches_schema(self):
-		annexure = [{"employee": "EMP-0001", "gross_salary": 1200000, "total_tax": 60000}]
-		challan = frappe._dict(
-			name="TDS-CH-0001",
-			challan_serial_no="12345",
-			bsr_code="1234567",
-			challan_date="2027-03-07",
-			tds_amount=5000,
-			surcharge_amount=0,
-			education_cess=0,
-			interest=0,
-			fee=0,
-			others=0,
-			deposit_amount=5000,
-		)
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[challan]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=("12345", "1234567")),
-			patch.object(sheet_json, "_salary_annexure", return_value=annexure),
-			patch.object(sheet_json, "previously_utilised", return_value=0.0),
-		):
-			book = sheet_json.build_sheet_json(self._doc(quarter="Q4"), "form24q_workbook")
-		self._validate(book, "form24q_workbook")
-		salary = book["sheets"][4]["blocks"][0]
-		self.assertEqual(salary["name"], "salary_detail_table")
-		self.assertEqual(len(salary["rows"]), 1)
-
-	def test_tan_is_present_in_the_payer_sheet(self):
-		# The exact defect behind Sandbox's "TAN mismatch": no payer_sheet TAN.
-		for workbook in ("form138_workbook", "form24q_workbook"):
-			book = self._build(workbook)
-			payer = book["sheets"][0]["blocks"][0]
-			tan = next(v for item in payer["items"] for k, v in item.items() if k == "tan")
-			self.assertEqual(tan, "MUMW03366G", workbook)
-
-	def test_deductor_type_sends_only_the_itd_code(self):
-		book = self._build("form138_workbook")
-		payer = book["sheets"][0]["blocks"][0]
-		value = next(v for item in payer["items"] for k, v in item.items() if k == "deductor_type")
-		self.assertEqual(value, "K")
-
-	def test_dates_are_epoch_milliseconds(self):
-		book = self._build("form138_workbook")
-		challan_row = book["sheets"][2]["blocks"][0]["rows"][0]
-		epoch = challan_row[2]
-		self.assertIsInstance(epoch, int)
-		# Milliseconds, not seconds — a seconds value would be ~1e9.
-		self.assertGreater(epoch, 1_000_000_000_000)
-
-	def test_payment_rows_reference_the_payee_serial(self):
-		book = self._build("form138_workbook")
-		payee_sr = book["sheets"][1]["blocks"][0]["rows"][0][0]
-		payment_sr = book["sheets"][3]["blocks"][0]["rows"][0][0]
-		self.assertEqual(payee_sr, payment_sr)
-
-	def test_workbook_chosen_by_act_year(self):
-		self.assertEqual(
-			sheet_json.workbook_name_for(frappe._dict(financial_year="2026-2027")), "form138_workbook"
-		)
-		self.assertEqual(
-			sheet_json.workbook_name_for(frappe._dict(financial_year="2025-2026")), "form24q_workbook"
-		)
-
-	def test_complete_profile_reports_nothing_missing(self):
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=(None, None)),
-			patch.object(sheet_json, "_salary_annexure", return_value=[]),
-		):
-			for workbook in ("form138_workbook", "form24q_workbook"):
-				self.assertEqual(sheet_json.missing_payer_fields(self._doc(), workbook), [], workbook)
-
-	def test_missing_deductor_pan_is_reported(self):
-		# The exact hole behind the live "TAN mismatch": a non-nullable payer column
-		# left blank. It must be named locally, not bounced back by Sandbox.
-		doc = self._doc()
-		doc.pan = None
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=(None, None)),
-			patch.object(sheet_json, "_salary_annexure", return_value=[]),
-		):
-			missing = sheet_json.missing_payer_fields(doc, "form138_workbook")
-		self.assertTrue(any(item.endswith("pan") for item in missing), missing)
-
-	def test_missing_deductor_type_reported_for_new_act_only(self):
-		doc = self._doc()
-		doc.deductor_type_code = None
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=(None, None)),
-			patch.object(sheet_json, "_salary_annexure", return_value=[]),
-		):
-			self.assertTrue(
-				any("deductor_type" in m for m in sheet_json.missing_payer_fields(doc, "form138_workbook"))
-			)
-			# form24q has no deductor_type column at all.
-			self.assertEqual(sheet_json.missing_payer_fields(doc, "form24q_workbook"), [])
-
-	def _corrupt(self, mutate, workbook="form138_workbook"):
-		book = self._build(workbook)
-		mutate(book)
-		return validate_workbook(book, self._schema(workbook))
-
-	def test_validator_catches_wrong_type(self):
-		def mutate(book):
-			book["sheets"][0]["blocks"][0]["items"][1]["tan"] = 12345
-
-		self.assertTrue(any("not of type" in e for e in self._corrupt(mutate)))
-
-	def test_validator_catches_bad_pattern(self):
-		# Only form24q constrains the TAN format; form138 declares a plain string.
-		def mutate(book):
-			book["sheets"][0]["blocks"][0]["items"][1]["tan"] = "NOTATAN"
-
-		self.assertTrue(any("does not match" in e for e in self._corrupt(mutate, "form24q_workbook")))
-
-	def test_validator_catches_unknown_key(self):
-		def mutate(book):
-			book["sheets"][0]["blocks"][0]["items"].append({"nonsense": "x"})
-
-		self.assertTrue(any("unknown key" in e for e in self._corrupt(mutate)))
-
-	def test_validator_catches_header_drift(self):
-		# The original defect class: a column named differently from the contract.
-		def mutate(book):
-			book["sheets"][3]["blocks"][0]["header"][8] = "heath_and_education_cess"
-
-		self.assertTrue(any("header mismatch" in e for e in self._corrupt(mutate, "form24q_workbook")))
-
-	def test_validator_catches_short_row(self):
-		def mutate(book):
-			book["sheets"][1]["blocks"][0]["rows"][0].pop()
-
-		self.assertTrue(any("columns, expected" in e for e in self._corrupt(mutate)))
-
-	def test_validator_catches_bad_enum(self):
-		def mutate(book):
-			book["sheets"][2]["blocks"][0]["rows"][0][3] = "not_a_minor_head"
-
-		self.assertTrue(any("not in" in e for e in self._corrupt(mutate, "form24q_workbook")))
-
-	def test_validator_catches_unexpected_sheet(self):
-		def mutate(book):
-			book["sheets"][0]["name"] = "mystery_sheet"
-
-		self.assertTrue(any("unexpected" in e for e in self._corrupt(mutate)))
-
-	def _mismatches(self, doc, workbook="form138_workbook", challans=None, earlier=0.0):
-		challan = frappe._dict(
-			name="TDS-CH-0001",
-			challan_serial_no="12345",
-			bsr_code="1234567",
-			challan_date="2026-06-07",
-			tds_amount=5000,
-			surcharge_amount=0,
-			education_cess=0,
-			interest=0,
-			fee=0,
-			others=0,
-			deposit_amount=5000,
-		)
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=challans or [challan]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=("12345", "1234567")),
-			patch.object(sheet_json, "previously_utilised", return_value=earlier),
-		):
-			return sheet_json.challan_payment_mismatches(doc, workbook)
-
-	def test_fully_drawn_challan_reports_no_mismatch(self):
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 5000
-		doc.deductees[0].tax_deposited = 5000
-		self.assertEqual(self._mismatches(doc), [])
-
-	def test_partly_used_challan_is_allowed(self):
-		# A challan may hold more than the return draws — the balance carries over.
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 4000  # challan carries 5000
-		doc.deductees[0].tax_deposited = 4000
-		self.assertEqual(self._mismatches(doc), [])
-
-	def test_unused_challan_is_allowed(self):
-		doc = self._doc()
-		doc.deductees[0].challan = None
-		problems = self._mismatches(doc)
-		# The unlinked row is still reported, but the untouched challan is not.
-		self.assertTrue(all("only" not in p for p in problems), problems)
-
-	def test_over_drawing_a_challan_is_reported(self):
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 6000  # challan only carries 5000
-		doc.deductees[0].tax_deposited = 6000
-		problems = self._mismatches(doc)
-		self.assertEqual(len(problems), 1)
-		self.assertIn("12345", problems[0])
-		self.assertIn("5000", problems[0])
-		self.assertIn("6000", problems[0])
-
-	def test_earlier_returns_count_towards_the_challan(self):
-		# 3000 already utilised leaves 2000; drawing 4000 more over-draws by 2000.
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 4000
-		doc.deductees[0].tax_deposited = 4000
-		problems = self._mismatches(doc, earlier=3000.0)
-		self.assertEqual(len(problems), 1)
-		self.assertIn("3000", problems[0])
-		self.assertIn("2000", problems[0])
-
-	def test_within_remaining_balance_is_allowed(self):
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 2000
-		doc.deductees[0].tax_deposited = 2000
-		self.assertEqual(self._mismatches(doc, earlier=3000.0), [])
-
-	def test_interest_and_fee_do_not_count_as_tax(self):
-		# deposit_amount carries interest/fee; deduction rows never do, so folding the
-		# gross deposit into the tax column would make the challan look over-drawn.
-		challan = frappe._dict(
-			name="TDS-CH-0001",
-			challan_serial_no="12345",
-			bsr_code="1234567",
-			challan_date="2026-06-07",
-			tds_amount=5000,
-			surcharge_amount=0,
-			education_cess=0,
-			interest=300,
-			fee=200,
-			others=0,
-			deposit_amount=5500,
-		)
-		doc = self._doc()
-		doc.deductees[0].tax_deducted = 5000
-		doc.deductees[0].tax_deposited = 5000
-		self.assertEqual(self._mismatches(doc, challans=[challan]), [])
-
-	def test_challan_sheet_excludes_interest_from_tax_columns(self):
-		challan = frappe._dict(
-			name="TDS-CH-0001",
-			challan_serial_no="12345",
-			bsr_code="1234567",
-			challan_date="2026-06-07",
-			tds_amount=5000,
-			surcharge_amount=0,
-			education_cess=0,
-			interest=300,
-			fee=200,
-			others=0,
-			deposit_amount=5500,
-		)
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[challan]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=("12345", "1234567")),
-			patch.object(sheet_json, "_salary_annexure", return_value=[]),
-			patch.object(sheet_json, "previously_utilised", return_value=0.0),
-		):
-			book = sheet_json.build_sheet_json(self._doc(), "form138_workbook")
-		row = book["sheets"][2]["blocks"][0]["rows"][0]
-		self.assertEqual(row[6], 5000, "total_tax_deducted must exclude interest/fee")
-		self.assertEqual(row[10], 5000, "total_tax_deposited must exclude interest/fee")
-		self.assertEqual(row[7], 300)
-		self.assertEqual(row[8], 200)
-
-	def test_unlinked_deduction_row_is_reported(self):
-		doc = self._doc()
-		doc.deductees[0].challan = None
-		with (
-			patch.object(sheet_json, "get_challan_rows", return_value=[]),
-			patch.object(sheet_json.frappe.db, "get_value", return_value=(None, None)),
-		):
-			problems = sheet_json.challan_payment_mismatches(doc, "form138_workbook")
-		self.assertTrue(any("not linked to any challan" in p for p in problems), problems)
-
-	def test_unknown_workbook_is_rejected(self):
-		self.assertRaises(
-			frappe.ValidationError, sheet_json.build_sheet_json, self._doc(), "form999_workbook"
-		)
-
-
-class TestValidationIssues(IntegrationTestCase):
-	def test_report_json_list_becomes_issue_rows(self):
-		content = b'[{"message": "PAN mismatch for row 3"}]'
-		issues = json.loads(filing._issues_json(content, "report.json"))
-		self.assertEqual(issues[0]["message"], "PAN mismatch for row 3")
-
-	def test_wrapped_issues_key_is_unwrapped(self):
-		content = b'{"issues": [{"message": "short deduction"}]}'
-		issues = json.loads(filing._issues_json(content, "report.json"))
-		self.assertEqual(issues[0]["message"], "short deduction")
-
-	def test_non_json_report_points_at_the_attachment(self):
-		# Failure reports are XLSX; the user gets a pointer, never a silent pass.
-		issues = json.loads(filing._issues_json(b"PK\x03\x04binary", "report.xlsx"))
-		self.assertEqual(len(issues), 1)
-		self.assertIn("report.xlsx", issues[0]["message"])
-
-	def test_undownloadable_report_is_still_surfaced(self):
-		issues = json.loads(filing._issues_json(None, None))
-		self.assertEqual(len(issues), 1)
-		self.assertTrue(issues[0]["message"])
-
-
-class TestFvuZipHandling(IntegrationTestCase):
-	def test_fvu_member_extracted_from_zip(self):
-		content = _mock_file_bytes("mock://result/fvu.zip")
-		self.assertEqual(filing._extract_from_zip(content, ".fvu"), b"MOCK-FVU-FILE\n")
-
-	def test_missing_member_returns_none(self):
-		content = _mock_file_bytes("mock://result/fvu.zip")
-		self.assertIsNone(filing._extract_from_zip(content, ".pdf"))
-
-	def test_non_zip_payload_is_tolerated(self):
-		self.assertIsNone(filing._extract_from_zip(b"not-a-zip", ".fvu"))
-
-
-class TestCredentialResolution(IntegrationTestCase):
-	"""Sandbox credentials resolve from Payroll Settings or from site config.
-
-	A site provisioned by Frappe Cloud gets the pair through site config; any
-	other site enters its own. Each case runs against a stub settings object so
-	the real Payroll Settings singleton is left alone.
-	"""
-
-	CONF_KEYS: ClassVar = (
-		tds_settings.CONF_API_KEY,
-		tds_settings.CONF_API_SECRET,
-		tds_settings.CONF_SANDBOX_MODE,
-		tds_settings.CONF_API_VERSION,
-	)
-
-	def setUp(self):
-		self.saved_conf = {key: frappe.conf.get(key) for key in self.CONF_KEYS}
-		self.clear_conf()
-
-	def tearDown(self):
-		self.clear_conf()
-		for key, value in self.saved_conf.items():
-			if value is not None:
-				frappe.conf[key] = value
-
-	def clear_conf(self):
-		for key in self.CONF_KEYS:
-			frappe.conf.pop(key, None)
-
-	def set_conf(self, **values):
-		for key, value in values.items():
-			frappe.conf[key] = value
-
-	def stub_settings(self, **values):
-		"""A stand-in for Payroll Settings that answers get()/get_password()."""
-		settings = frappe._dict(values)
-		settings.get_password = lambda fieldname, raise_exception=True: values.get(fieldname)
-		return settings
-
-	def test_site_credentials_are_used_when_present(self):
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		settings = self.stub_settings(tds_api_key="key_live_SITE", tds_api_secret="site", tds_sandbox_mode=0)
-
-		credentials = tds_settings.get_sandbox_credentials(settings)
-		self.assertEqual(credentials["api_key"], "key_live_SITE")
-		self.assertEqual(credentials["api_secret"], "site")
-		self.assertFalse(credentials["from_conf"])
-
-	def test_conf_credentials_are_the_fallback(self):
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-
-		credentials = tds_settings.get_sandbox_credentials(self.stub_settings())
-		self.assertEqual(credentials["api_key"], "key_test_CLOUD")
-		self.assertEqual(credentials["api_secret"], "cloud")
-		self.assertTrue(credentials["from_conf"])
-
-	def test_half_filled_site_pair_does_not_mix_with_conf(self):
-		# Pairing a site key with a cloud secret would fail auth confusingly.
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		settings = self.stub_settings(tds_api_key="key_live_SITE")
-
-		credentials = tds_settings.get_sandbox_credentials(settings)
-		self.assertEqual(credentials["api_key"], "key_test_CLOUD")
-		self.assertEqual(credentials["api_secret"], "cloud")
-		self.assertTrue(credentials["from_conf"])
-
-	def test_sandbox_mode_inferred_from_conf_key_prefix(self):
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		self.assertEqual(tds_settings.get_sandbox_credentials(self.stub_settings())["sandbox_mode"], 1)
-
-		self.set_conf(ip_tds_api_key="key_live_CLOUD")
-		self.assertEqual(tds_settings.get_sandbox_credentials(self.stub_settings())["sandbox_mode"], 0)
-
-	def test_explicit_conf_sandbox_mode_overrides_the_prefix(self):
-		self.set_conf(ip_tds_api_key="key_live_CLOUD", ip_tds_api_secret="cloud", ip_tds_sandbox_mode=1)
-		self.assertEqual(tds_settings.get_sandbox_credentials(self.stub_settings())["sandbox_mode"], 1)
-
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_sandbox_mode=0)
-		self.assertEqual(tds_settings.get_sandbox_credentials(self.stub_settings())["sandbox_mode"], 0)
-
-	def test_can_enable_requires_a_complete_pair(self):
-		self.assertFalse(tds_settings.can_enable_tds_filing(self.stub_settings()))
-		self.assertFalse(tds_settings.can_enable_tds_filing(self.stub_settings(tds_api_key="key_test_SITE")))
-		self.assertTrue(
-			tds_settings.can_enable_tds_filing(
-				self.stub_settings(tds_api_key="key_test_SITE", tds_api_secret="site")
-			)
-		)
-
-	def test_conf_pair_alone_allows_enabling(self):
-		self.assertFalse(tds_settings.can_enable_tds_filing(self.stub_settings()))
-
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		self.assertTrue(tds_settings.has_conf_credentials())
-		self.assertTrue(tds_settings.can_enable_tds_filing(self.stub_settings()))
-
-	def test_incomplete_conf_pair_is_ignored(self):
-		self.set_conf(ip_tds_api_key="key_test_CLOUD")
-		self.assertFalse(tds_settings.has_conf_credentials())
-		self.assertFalse(tds_settings.can_enable_tds_filing(self.stub_settings()))
-
-	def test_is_enabled_needs_both_the_switch_and_a_credential(self):
-		with_pair = {"tds_api_key": "key_test_SITE", "tds_api_secret": "site"}
-		self.assertFalse(tds_settings.is_tds_filing_enabled(self.stub_settings(**with_pair)))
-		self.assertFalse(tds_settings.is_tds_filing_enabled(self.stub_settings(enable_tds_filing=1)))
-		self.assertTrue(
-			tds_settings.is_tds_filing_enabled(self.stub_settings(enable_tds_filing=1, **with_pair))
-		)
-
-	def test_enabling_without_a_credential_is_refused(self):
-		doc = self.stub_settings(enable_tds_filing=1)
-		doc.has_value_changed = lambda fieldname: True
-
-		self.assertRaises(frappe.ValidationError, tds_settings.validate_tds_filing_settings, doc)
-
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		tds_settings.validate_tds_filing_settings(doc)
-
-	def test_bootinfo_reports_the_credential_source(self):
-		bootinfo = {}
-		set_bootinfo(bootinfo)
-		self.assertFalse(bootinfo["ip_tds_credentials_from_conf"])
-		self.assertEqual(bootinfo["ip_tds_sandbox_mode_from_conf"], 0)
-
-		self.set_conf(ip_tds_api_key="key_test_CLOUD", ip_tds_api_secret="cloud")
-		bootinfo = {}
-		set_bootinfo(bootinfo)
-		self.assertTrue(bootinfo["ip_tds_credentials_from_conf"])
-		self.assertEqual(bootinfo["ip_tds_sandbox_mode_from_conf"], 1)
-
-
-class TestCorrectionFVU(IntegrationTestCase):
-	def _return(self, **kwargs):
-		return frappe._dict(
-			filing_status="TXT Generated",
-			return_type="Revised",
-			txt_file="/x.txt",
-			csi_file="/x.csi",
-			conso_file=None,
-			tan="ABCD12345E",
-			quarter="Q2",
-			form_type="24Q",
-			financial_year="2026-2027",
-			**kwargs,
-		)
-
-	def test_correction_fvu_needs_the_conso_file(self):
-		self.assertRaises(frappe.ValidationError, filing._check_precondition, self._return(), "generate_fvu")
-
-	def test_original_fvu_does_not_need_a_conso_file(self):
-		doc = self._return()
-		doc.return_type = "Original"
-		filing._check_precondition(doc, "generate_fvu")
-
-	def test_correction_fvu_uploads_the_conso_file(self):
-		doc = self._return()
-		doc.conso_file = "/x.conso"
-		with patch.object(filing, "_read_attachment", side_effect=lambda url: url.encode()):
-			payloads = filing._upload_payloads(doc, None, "generate_fvu")
-		self.assertEqual(payloads["conso_file_upload_url"][0], b"/x.conso")
-		self.assertEqual(filing._request_body(doc, "generate_fvu")["filing_type"], "correction")
-
-	def test_original_fvu_uploads_no_conso_file(self):
-		doc = self._return()
-		doc.return_type = "Original"
-		with patch.object(filing, "_read_attachment", side_effect=lambda url: url.encode()):
-			payloads = filing._upload_payloads(doc, None, "generate_fvu")
-		self.assertNotIn("conso_file_upload_url", payloads)
-
-
-class TestEFileReceipt(IntegrationTestCase):
-	def test_receipt_number_is_read_from_the_token_row(self):
-		pdf = _mock_file_bytes("mock://result/receipt.pdf")
-		self.assertEqual(filing.receipt_number_from_pdf(pdf, MOCK_TOKEN_NUMBER), MOCK_RECEIPT_NUMBER)
-
-	def test_receipt_number_needs_the_matching_token(self):
-		pdf = _mock_file_bytes("mock://result/receipt.pdf")
-		self.assertIsNone(filing.receipt_number_from_pdf(pdf, "999999999999999"))
-		self.assertIsNone(filing.receipt_number_from_pdf(pdf, None))
-
-	def test_unreadable_receipt_gives_no_receipt_number(self):
-		self.assertIsNone(filing.receipt_number_from_pdf(b"not a pdf", MOCK_TOKEN_NUMBER))
-
-	def test_efile_result_keeps_token_and_receipt_numbers_apart(self):
-		# Sandbox calls the 15-digit token number receipt_number; the receipt number is only on the PDF.
-		doc = frappe._dict(name="RET-1", token_number=None, acknowledgement_number=None)
-		data = _mock_response("GET", "tds/compliance/e-file")["data"]
-		with patch.object(filing, "_attach") as attach:
-			filing._result_efile(doc, _FakeClient(), data)
-
-		self.assertEqual(doc.token_number, MOCK_TOKEN_NUMBER)
-		self.assertEqual(doc.acknowledgement_number, MOCK_RECEIPT_NUMBER)
-		self.assertEqual(attach.call_args[0][1], "receipt_file")
-		self.assertEqual(attach.call_args[0][2], "RET-1-receipt.pdf")
-
-	def test_receipt_attach_failure_does_not_stall_the_filing(self):
-		doc = frappe._dict(name="RET-1", token_number=None, acknowledgement_number=None)
-		data = _mock_response("GET", "tds/compliance/e-file")["data"]
-		with (
-			patch.object(filing, "_attach", side_effect=frappe.ValidationError),
-			patch.object(frappe, "log_error") as log_error,
-		):
-			filing._result_efile(doc, _FakeClient(), data)
-
-		self.assertEqual(doc.token_number, MOCK_TOKEN_NUMBER)
-		self.assertEqual(doc.acknowledgement_number, MOCK_RECEIPT_NUMBER)
-		log_error.assert_called_once()
-
-
-class TestTracesPasswordAccess(IntegrationTestCase):
-	def test_password_change_checks_access_to_the_named_company(self):
-		from india_payroll.india_payroll.tds import challans
-
-		with (
-			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_permission,
-			patch.object(challans, "start_traces_session") as save,
-		):
-			self.assertRaises(frappe.PermissionError, challans.set_traces_password, "Other Co", "secret")
-
-		self.assertEqual(has_permission.call_args.kwargs["doc"].company, "Other Co")
-		save.assert_not_called()
-
-
 class TestLastFailedRequest(IntegrationTestCase):
 	def _log(self, status, error=None, reference_name="RET-LAST-1"):
-		from india_payroll.india_payroll.tds.sandbox_client import INTEGRATION_SERVICE
-
 		log = frappe.get_doc(
 			{
 				"doctype": "Integration Request",
-				"integration_request_service": INTEGRATION_SERVICE,
-				"request_description": "POST https://api.sandbox.co.in/tds/compliance/traces/deductors/challans/search",
+				"integration_request_service": api_client.INTEGRATION_SERVICE,
+				"request_description": "POST https://api.example/tds/challans/search",
 				"status": status,
 				"error": error,
 				"reference_doctype": "TDS Return",
@@ -1977,33 +1765,28 @@ class TestLastFailedRequest(IntegrationTestCase):
 		return log.insert(ignore_permissions=True)
 
 	def test_latest_failure_is_shown(self):
-		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
-
 		self._log("Completed")
-		log = self._log("Failed", json.dumps({"code": 403, "message": "Insufficient privilege"}))
-		error = get_last_failed_request("TDS Return", "RET-LAST-1")
+		log = self._log(
+			"Failed",
+			json.dumps({"success": False, "error": {"code": "x", "message": "Insufficient privilege"}}),
+		)
+		error = api_client.get_last_failed_request("TDS Return", "RET-LAST-1")
 		self.assertEqual(error["message"], "Insufficient privilege")
 		self.assertEqual(error["name"], log.name)
 
 	def test_later_success_clears_it(self):
-		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
-
 		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
 		self._log("Completed")
-		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-1"))
-		self.assertIsNone(get_last_failed_request("TDS Return", "RET-LAST-OTHER"))
+		self.assertIsNone(api_client.get_last_failed_request("TDS Return", "RET-LAST-1"))
+		self.assertIsNone(api_client.get_last_failed_request("TDS Return", "RET-LAST-OTHER"))
 
 	def test_plain_text_and_exception_errors(self):
-		from india_payroll.india_payroll.tds.sandbox_client import _request_error_message
-
-		self.assertEqual(_request_error_message("timed out"), "timed out")
-		self.assertEqual(_request_error_message(json.dumps({"exception": "refused"})), "refused")
+		self.assertEqual(api_client._request_error_message("timed out"), "timed out")
+		self.assertEqual(api_client._request_error_message(json.dumps({"exception": "refused"})), "refused")
 
 	def test_link_hidden_without_access(self):
-		from india_payroll.india_payroll.tds.sandbox_client import get_last_failed_request
-
 		self._log("Failed", json.dumps({"message": "Insufficient privilege"}))
 		with patch.object(frappe, "has_permission", return_value=False):
-			error = get_last_failed_request("TDS Return", "RET-LAST-1")
+			error = api_client.get_last_failed_request("TDS Return", "RET-LAST-1")
 		self.assertIsNone(error["name"])
 		self.assertEqual(error["message"], "Insufficient privilege")

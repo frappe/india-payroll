@@ -156,7 +156,7 @@ def populate_deductees(doc) -> int:
 				"date_of_deduction": pay_date,
 				"amount_paid": flt(line.gross_pay),
 				"tax_deducted": flt(line.tax_deducted),
-				# Sandbox joins the payment sheet to the challan sheet, so every row
+				# The statement lists deductions under their challan, so every row
 				# needs a challan. Match on the month the challan pays for; with a
 				# single challan for the quarter, everything maps to it.
 				"challan": challan_by_month.get(month) or sole_challan,

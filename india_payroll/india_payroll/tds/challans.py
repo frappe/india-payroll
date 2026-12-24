@@ -1,41 +1,29 @@
-"""TDS challan lookups on TRACES, through Sandbox.
+"""TDS challan lookups on TRACES.
 
-Sandbox logs in to TRACES as the deductor with the TAN's TRACES password and hands
-back a short-lived deductor session. The challan calls carry that session's token,
-which identifies the TAN. We keep the tokens in the site cache until they expire and
-never store the password.
+Each call logs in to TRACES as the deductor, with the TAN's TRACES password in the call:
 
-    POST /tds/traces/deductors/authenticate                -> deductor session for a TAN
-    POST /tds/traces/deductors/refresh                     -> renew the session
-    POST /tds/compliance/traces/deductors/challan          -> one challan by BSR, serial, date
-    POST /tds/compliance/traces/deductors/challans/search  -> challans by deposit date range
+    POST /challans/lookup  -> one challan by BSR code, serial and date
+    POST /challans/search  -> challans by deposit date range
+
+Checking and importing are separate calls, so the password is kept, encrypted, in the
+site cache for a few minutes. It is never stored in the database.
 
 A challan the bank has not reported to the department is missing here as well,
 which is what leaves a CSI empty and fails the FVU. Checking before filing
 catches that while there is still time to take it up with the bank.
 """
 
-import time
-from datetime import datetime
-
 import frappe
 from frappe import _
 from frappe.utils import add_months, flt, get_last_day, getdate, now_datetime
+from frappe.utils.password import decrypt, encrypt
 
-from india_payroll.india_payroll.tds.csi import IST, _epoch_ms, get_csi_date_range
-from india_payroll.india_payroll.tds.sandbox_client import SandboxAPIError
+from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient
+from india_payroll.india_payroll.tds.csi import get_csi_date_range
 from india_payroll.india_payroll.tds.validators import validate_tan
 
-TRACES_AUTH_ENDPOINT = "tds/traces/deductors/authenticate"
-TRACES_REFRESH_ENDPOINT = "tds/traces/deductors/refresh"
-CHALLAN_ENDPOINT = "tds/compliance/traces/deductors/challan"
-CHALLAN_SEARCH_ENDPOINT = "tds/compliance/traces/deductors/challans/search"
-TRACES_AUTH_ENTITY = "in.co.sandbox.tds.compliance.traces.authentication.request"
-CHALLAN_ENTITY = "in.co.sandbox.tds.compliance.challan.request"
-CHALLAN_SEARCH_ENTITY = "in.co.sandbox.tds.compliance.challan.search"
-SEARCH_PAGE_SIZE = 50
 NOT_FOUND = "Not Found"
-EXPIRY_MARGIN_MS = 60_000
+PASSWORD_TTL = 15 * 60  # seconds
 
 MINOR_HEADS = {
 	"200": "TDS Payable by Taxpayer (200)",
@@ -50,79 +38,33 @@ TDS_TYPE_ORDER = (SALARY_TDS, HYBRID_TDS, NON_SALARY_TDS, None)
 
 
 class TracesCredentialsRequired(frappe.ValidationError):
-	"""There is no usable TRACES session for the TAN, so the password is needed."""
+	"""There is no usable TRACES password for the TAN, so it must be asked for."""
 
 
-def start_traces_session(client, tan: str, password: str) -> None:
-	"""Log in to TRACES as the deductor and keep the session's tokens."""
-	tan = validate_tan(tan, "TAN")
-	if not password:
-		frappe.throw(_("Enter the TRACES password for TAN {0}.").format(tan))
-
-	try:
-		response = client.request(
-			"POST",
-			TRACES_AUTH_ENDPOINT,
-			json_body={"@entity": TRACES_AUTH_ENTITY, "tan": tan, "password": password},
-		)
-	except SandboxAPIError as e:
-		if "invalid credentials" in str(e).lower():
-			raise TracesCredentialsRequired(
-				_("TRACES rejected the password for TAN {0}. Enter the current one.").format(tan)
-			) from e
-		raise
-	_save_session(tan, _data(response))
-
-
-def end_traces_session(tan: str) -> None:
-	frappe.cache.delete_value(_session_key(tan))
-
-
-def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, paid_date, **log) -> dict | None:
+def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, deposit_date, **log) -> dict | None:
 	"""The challan as TRACES has it, or None when TRACES has no such challan."""
-	try:
-		response = _traces_request(
-			client,
-			tan,
-			CHALLAN_ENDPOINT,
-			{
-				"@entity": CHALLAN_ENTITY,
-				"bsr_code": normalize_bsr(bsr_code),
-				"challan_serial": normalize_serial(challan_serial),
-				"paid_date_epoch": _epoch_ms(paid_date),
-			},
-			**log,
-		)
-	except SandboxAPIError as e:
-		if "challan not found" in str(e).lower():
-			return None
-		raise
-	return _data(response)
+	return _traces_request(
+		client,
+		tan,
+		"challans/lookup",
+		{
+			"bsr_code": normalize_bsr(bsr_code),
+			"challan_serial": normalize_serial(challan_serial),
+			"deposit_date": str(getdate(deposit_date)),
+		},
+		**log,
+	).get("challan")
 
 
 def search_challans(client, tan: str, from_date, to_date, **log) -> list[dict]:
-	"""Every challan TRACES has for the TAN with a deposit date in the range, across all pages."""
-	challans = []
-	page = 0
-	while True:
-		response = _traces_request(
-			client,
-			tan,
-			CHALLAN_SEARCH_ENDPOINT,
-			{
-				"@entity": CHALLAN_SEARCH_ENTITY,
-				"from_date_epoch": _epoch_ms(from_date),
-				"to_date_epoch": _epoch_ms(to_date),
-				"page_number": page,
-				"page_size": SEARCH_PAGE_SIZE,
-			},
-			**log,
-		)
-		data = _data(response)
-		challans.extend(data.get("data") or [])
-		page += 1
-		if page >= (data.get("totalPages") or 0):
-			return challans
+	"""Every challan TRACES has for the TAN with a deposit date in the range."""
+	return _traces_request(
+		client,
+		tan,
+		"challans/search",
+		{"from": str(getdate(from_date)), "to": str(getdate(to_date))},
+		**log,
+	)["challans"]
 
 
 def get_search_range(company: str, financial_year: str, quarter: str) -> tuple:
@@ -145,87 +87,43 @@ def recorded_challan_keys(company: str) -> set:
 	}
 
 
-def _traces_request(client, tan: str, endpoint: str, body: dict, **log) -> dict:
+def _traces_request(client, tan: str, path: str, body: dict, **log) -> dict:
 	tan = validate_tan(tan, "TAN")
-	session = _active_session(client, tan)
-	try:
-		response = client.request(
-			"POST", endpoint, json_body=body, authorization=session["access_token"], **log
-		)
-	except SandboxAPIError as e:
-		if not _is_session_rejection(e):
-			raise
-		end_traces_session(tan)
-		if not session.get("used"):
-			raise
+	password = _get_password(tan)
+	if not password:
 		raise TracesCredentialsRequired(
-			_("The TRACES session for TAN {0} has ended. Enter the TRACES password to continue.").format(tan)
-		) from e
-
-	if not session.get("used"):
-		session["used"] = True
-		_cache_session(tan, session)
-	return response
-
-
-def _active_session(client, tan: str) -> dict:
-	"""The TAN's session, renewed when its access token has run out, or asks for the password."""
-	session = frappe.cache.get_value(_session_key(tan))
-	now = _now_ms()
-	if session and session["access_token_expiry"] > now + EXPIRY_MARGIN_MS:
-		return session
-
-	if session and session["refresh_token_expiry"] > now + EXPIRY_MARGIN_MS:
-		try:
-			response = client.request("POST", TRACES_REFRESH_ENDPOINT, authorization=session["refresh_token"])
-		except SandboxAPIError as e:
-			if not _is_session_rejection(e):
-				raise
-		else:
-			return _save_session(tan, _data(response), used=session.get("used"))
-
-	end_traces_session(tan)
-	raise TracesCredentialsRequired(_("Enter the TRACES password for TAN {0} to check challans.").format(tan))
+			_("Enter the TRACES password for TAN {0} to check challans.").format(tan)
+		)
+	try:
+		return client.request("POST", path, {"tan": tan, "password": password, **body}, **log)
+	except TDSAPIError as e:
+		if e.code in ("password_invalid", "login_refused"):
+			# Sent again, it would count towards the wrong logins that lock the account.
+			forget_traces_password(tan)
+		if e.code == "password_invalid":
+			frappe.clear_last_message()  # the password prompt says it instead
+			raise TracesCredentialsRequired(
+				_("TRACES rejected the password for TAN {0}. Enter the current one.").format(tan)
+			) from e
+		raise
 
 
-def _save_session(tan: str, data: dict, used: bool = False) -> dict:
-	if not data.get("access_token") or not data.get("refresh_token"):
-		frappe.throw(_("Sandbox did not return a TRACES session for TAN {0}.").format(tan))
-
-	session = {
-		"access_token": data["access_token"],
-		"refresh_token": data["refresh_token"],
-		"access_token_expiry": int(data.get("access_token_expiry") or 0),
-		"refresh_token_expiry": int(data.get("refresh_token_expiry") or 0),
-		"used": bool(used),
-	}
-	_cache_session(tan, session)
-	return session
+def _password_key(tan: str) -> str:
+	return f"india_payroll:traces_password:{tan}"
 
 
-def _cache_session(tan: str, session: dict) -> None:
-	ttl = (max(session["access_token_expiry"], session["refresh_token_expiry"]) - _now_ms()) // 1000
-	if ttl > 0:
-		frappe.cache.set_value(_session_key(tan), session, expires_in_sec=ttl)
+def _get_password(tan: str) -> str | None:
+	encrypted = frappe.cache.get_value(_password_key(tan), user=True, expires=True)
+	return decrypt(encrypted) if encrypted else None
 
 
-def _session_key(tan: str) -> str:
-	return f"india_payroll:traces_session:{tan}"
+def keep_traces_password(tan: str, password: str) -> None:
+	"""Keep the password for the user who typed it, long enough to check and then import."""
+	frappe.cache.set_value(_password_key(tan), encrypt(password), user=True, expires_in_sec=PASSWORD_TTL)
 
 
-def _is_session_rejection(error: SandboxAPIError) -> bool:
-	message = str(error).lower()
-	return "(401)" in message or "(403)" in message
-
-
-def _now_ms() -> int:
-	return int(time.time() * 1000)
-
-
-def _data(response) -> dict:
-	if not isinstance(response, dict):
-		return {}
-	return response.get("data") or {}
+def forget_traces_password(tan: str) -> None:
+	frappe.cache.delete_value(_password_key(tan), user=frappe.session.user)
 
 
 def normalize_bsr(value) -> str:
@@ -236,20 +134,12 @@ def normalize_serial(value) -> str:
 	return str(value or "").strip().zfill(5)
 
 
-def paid_date(challan: dict):
-	"""The deposit date of a TRACES challan, on the IST calendar."""
-	epoch = challan.get("paid_date_epoch")
-	if epoch is None:
-		return None
-	return datetime.fromtimestamp(epoch / 1000, tz=IST).date()
-
-
 def challan_key(bsr_code, challan_serial, deposit_date) -> tuple:
 	return normalize_bsr(bsr_code), normalize_serial(challan_serial), getdate(deposit_date)
 
 
 def traces_key(challan: dict) -> tuple:
-	return challan_key(challan.get("bsr_code"), challan.get("challan_serial"), paid_date(challan))
+	return challan_key(challan["bsr_code"], challan["challan_serial"], challan["deposit_date"])
 
 
 def traces_values(challan: dict | None) -> dict:
@@ -265,11 +155,14 @@ def traces_values(challan: dict | None) -> dict:
 		)
 		return values
 
-	consumption = challan.get("consumption_details") or {}
+	amount = flt(challan["amount"])
+	unclaimed = challan["status"] == "unclaimed"
+	# TRACES gives no consumption for an unclaimed challan: all of it is available.
+	consumption = challan.get("consumption") or {"available_amount": amount if unclaimed else 0}
 	values.update(
-		traces_status=challan.get("status") or "",
-		traces_cin=challan.get("challan_identification_number"),
-		traces_amount=flt(challan.get("total_amount")),
+		traces_status=challan["status"].upper(),
+		traces_cin=challan["cin"],
+		traces_amount=amount,
 		traces_claimed_amount=flt(consumption.get("claimed_amount")),
 		traces_available_amount=flt(consumption.get("available_amount")),
 	)
@@ -278,15 +171,15 @@ def traces_values(challan: dict | None) -> dict:
 
 def new_challan_values(challan: dict) -> dict:
 	"""TDS Challan fields for a challan found on TRACES but not yet recorded."""
-	breakdown = challan.get("tax_breakdown") or []
+	breakup = challan.get("breakup") or []
 	values = {
-		"challan_date": paid_date(challan),
+		"challan_date": getdate(challan["deposit_date"]),
 		"bsr_code": normalize_bsr(challan.get("bsr_code")),
 		"challan_serial_no": normalize_serial(challan.get("challan_serial")),
-		"deposit_amount": flt(challan.get("total_amount")),
-		"tds_amount": sum(flt(row.get("tax_amount")) for row in breakdown),
-		"surcharge_amount": sum(flt(row.get("surcharge")) for row in breakdown),
-		"education_cess": sum(flt(row.get("cess")) for row in breakdown),
+		"deposit_amount": flt(challan["amount"]),
+		"tds_amount": sum(flt(row.get("tax")) for row in breakup),
+		"surcharge_amount": sum(flt(row.get("surcharge")) for row in breakup),
+		"education_cess": sum(flt(row.get("cess")) for row in breakup),
 	}
 	if challan.get("minor_head") in MINOR_HEADS:
 		values["minor_head"] = MINOR_HEADS[challan["minor_head"]]
@@ -295,16 +188,15 @@ def new_challan_values(challan: dict) -> dict:
 
 
 def challan_sections(challan: dict) -> list[str]:
-	breakdown = challan.get("tax_breakdown") or []
-	sections = [str(row["section"]).strip() for row in breakdown if row.get("section")]
-	if not sections and challan.get("section_code"):
-		sections = [str(challan["section_code"]).strip()]
+	sections = [str(row["section"]).strip() for row in challan.get("breakup") or [] if row.get("section")]
+	if not sections and challan.get("section"):
+		sections = [str(challan["section"]).strip()]
 	return sections
 
 
 def tds_type(challan: dict) -> str | None:
 	"""Salary or Non-salary when every section on the challan is one kind, else Hybrid."""
-	sections = [*challan_sections(challan), str(challan.get("section_code") or "").strip()]
+	sections = [*challan_sections(challan), str(challan.get("section") or "").strip()]
 	salary = {s.upper() in SALARY_SECTIONS for s in sections if s}
 	if not salary:
 		return None
@@ -318,10 +210,10 @@ def summarize(challan: dict) -> dict:
 	return {
 		"bsr_code": normalize_bsr(challan.get("bsr_code")),
 		"challan_serial": normalize_serial(challan.get("challan_serial")),
-		"deposit_date": paid_date(challan),
-		"amount": flt(challan.get("total_amount")),
-		"cin": challan.get("challan_identification_number"),
-		"status": challan.get("status"),
+		"deposit_date": getdate(challan["deposit_date"]),
+		"amount": flt(challan["amount"]),
+		"cin": challan["cin"],
+		"status": challan["status"].upper(),
 		"minor_head": challan.get("minor_head"),
 		"section": ", ".join(challan_sections(challan)),
 		"tds_type": tds_type(challan),
@@ -330,8 +222,6 @@ def summarize(challan: dict) -> dict:
 
 @frappe.whitelist(methods=["POST"])
 def set_traces_password(company: str, password: str) -> None:
-	from india_payroll.india_payroll.tds.sandbox_client import SandboxTDSClient
-
 	frappe.has_permission(
 		"TDS Challan", "write", doc=frappe.get_doc({"doctype": "TDS Challan", "company": company}), throw=True
 	)
@@ -340,4 +230,4 @@ def set_traces_password(company: str, password: str) -> None:
 		frappe.throw(
 			_("Company {0} has no TAN. Set it in the company's TDS Deductor Details.").format(company)
 		)
-	start_traces_session(SandboxTDSClient(), tan, password)
+	keep_traces_password(tan, password)

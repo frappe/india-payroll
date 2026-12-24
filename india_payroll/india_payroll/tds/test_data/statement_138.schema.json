@@ -1,0 +1,443 @@
+{
+	"$defs": {
+		"amount": {
+			"type": [
+				"number",
+				"string"
+			],
+			"pattern": "^-?[0-9]+(\\.[0-9]{1,2})?$"
+		},
+		"challan_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"nil_challan": {
+					"$ref": "#/$defs/flag"
+				},
+				"tax": {
+					"$ref": "#/$defs/amount"
+				},
+				"interest": {
+					"$ref": "#/$defs/amount"
+				},
+				"fee": {
+					"$ref": "#/$defs/amount"
+				},
+				"others": {
+					"$ref": "#/$defs/amount"
+				},
+				"interest_allocation": {
+					"$ref": "#/$defs/amount"
+				},
+				"other_allocation": {
+					"$ref": "#/$defs/amount"
+				},
+				"payment_mode": {
+					"$ref": "#/$defs/code"
+				},
+				"bsr_code": {
+					"$ref": "#/$defs/text"
+				},
+				"challan_serial_number": {
+					"$ref": "#/$defs/text"
+				},
+				"challan_date": {
+					"$ref": "#/$defs/date"
+				},
+				"minor_head": {
+					"$ref": "#/$defs/code"
+				},
+				"entries": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/entry_138"
+					}
+				}
+			},
+			"required": [
+				"tax",
+				"interest",
+				"fee",
+				"others",
+				"entries"
+			]
+		},
+		"code": {
+			"type": "string",
+			"pattern": "^[^\\^\\r\\n]*$"
+		},
+		"date": {
+			"type": "string",
+			"format": "date"
+		},
+		"deductor": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/text"
+				},
+				"pan": {
+					"$ref": "#/$defs/text"
+				},
+				"address": {
+					"$ref": "#/$defs/deductor_address"
+				},
+				"email": {
+					"$ref": "#/$defs/text"
+				},
+				"phone_country_code": {
+					"$ref": "#/$defs/text"
+				},
+				"phone_number": {
+					"$ref": "#/$defs/text"
+				},
+				"deductor_type": {
+					"$ref": "#/$defs/code"
+				},
+				"government_state_code": {
+					"$ref": "#/$defs/code"
+				},
+				"ministry_code": {
+					"$ref": "#/$defs/code"
+				},
+				"ministry_name_other": {
+					"$ref": "#/$defs/text"
+				},
+				"account_office_id": {
+					"$ref": "#/$defs/text"
+				},
+				"gstin": {
+					"$ref": "#/$defs/text"
+				}
+			}
+		},
+		"deductor_address": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"flat": {
+					"$ref": "#/$defs/text"
+				},
+				"post_office": {
+					"$ref": "#/$defs/text"
+				},
+				"road": {
+					"$ref": "#/$defs/text"
+				},
+				"area": {
+					"$ref": "#/$defs/text"
+				},
+				"district": {
+					"$ref": "#/$defs/text"
+				},
+				"state": {
+					"$ref": "#/$defs/code"
+				},
+				"pincode": {
+					"$ref": "#/$defs/text"
+				},
+				"country": {
+					"$ref": "#/$defs/text"
+				}
+			}
+		},
+		"defaults_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"deductor": {
+					"$ref": "#/$defs/deductor"
+				},
+				"responsible_person": {
+					"$ref": "#/$defs/responsible_person"
+				},
+				"previous_statement_filed": {
+					"$ref": "#/$defs/flag"
+				},
+				"previous_receipt_number": {
+					"$ref": "#/$defs/text"
+				},
+				"challans": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/defaults_challan_138"
+					}
+				},
+				"earlier_payments": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/earlier_payment"
+					}
+				}
+			},
+			"required": [
+				"challans"
+			]
+		},
+		"defaults_challan_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"nil_challan": {
+					"$ref": "#/$defs/flag"
+				},
+				"tax": {
+					"$ref": "#/$defs/amount"
+				},
+				"interest": {
+					"$ref": "#/$defs/amount"
+				},
+				"fee": {
+					"$ref": "#/$defs/amount"
+				},
+				"others": {
+					"$ref": "#/$defs/amount"
+				},
+				"interest_allocation": {
+					"$ref": "#/$defs/amount"
+				},
+				"other_allocation": {
+					"$ref": "#/$defs/amount"
+				},
+				"payment_mode": {
+					"$ref": "#/$defs/code"
+				},
+				"bsr_code": {
+					"$ref": "#/$defs/text"
+				},
+				"challan_serial_number": {
+					"$ref": "#/$defs/text"
+				},
+				"challan_date": {
+					"$ref": "#/$defs/date"
+				},
+				"minor_head": {
+					"$ref": "#/$defs/code"
+				},
+				"entries": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/defaults_entry_138"
+					}
+				},
+				"credit_used_elsewhere": {
+					"$ref": "#/$defs/amount"
+				}
+			},
+			"required": [
+				"tax",
+				"interest",
+				"fee",
+				"others",
+				"entries"
+			]
+		},
+		"defaults_entry_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"pan": {
+					"$ref": "#/$defs/text"
+				},
+				"name": {
+					"$ref": "#/$defs/text"
+				},
+				"section_code": {
+					"$ref": "#/$defs/code"
+				},
+				"deduction_deposited": {
+					"$ref": "#/$defs/flag"
+				},
+				"date_of_payment": {
+					"$ref": "#/$defs/date"
+				},
+				"amount_paid": {
+					"$ref": "#/$defs/amount"
+				},
+				"tax_deducted": {
+					"$ref": "#/$defs/amount"
+				},
+				"tax_deposited": {
+					"$ref": "#/$defs/amount"
+				},
+				"date_of_deduction": {
+					"$ref": "#/$defs/date"
+				},
+				"reason_code": {
+					"$ref": "#/$defs/code"
+				},
+				"certificate_number": {
+					"$ref": "#/$defs/text"
+				},
+				"date_of_deposit": {
+					"$ref": "#/$defs/date"
+				},
+				"pan_operative": {
+					"$ref": "#/$defs/flag"
+				}
+			},
+			"required": [
+				"tax_deducted",
+				"tax_deposited"
+			]
+		},
+		"earlier_payment": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"pan",
+				"section_code",
+				"amount_paid"
+			],
+			"properties": {
+				"pan": {
+					"$ref": "#/$defs/text"
+				},
+				"section_code": {
+					"$ref": "#/$defs/code"
+				},
+				"amount_paid": {
+					"$ref": "#/$defs/amount"
+				}
+			}
+		},
+		"entry_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"pan": {
+					"$ref": "#/$defs/text"
+				},
+				"name": {
+					"$ref": "#/$defs/text"
+				},
+				"section_code": {
+					"$ref": "#/$defs/code"
+				},
+				"deduction_deposited": {
+					"$ref": "#/$defs/flag"
+				},
+				"date_of_payment": {
+					"$ref": "#/$defs/date"
+				},
+				"amount_paid": {
+					"$ref": "#/$defs/amount"
+				},
+				"tax_deducted": {
+					"$ref": "#/$defs/amount"
+				},
+				"tax_deposited": {
+					"$ref": "#/$defs/amount"
+				},
+				"date_of_deduction": {
+					"$ref": "#/$defs/date"
+				},
+				"reason_code": {
+					"$ref": "#/$defs/code"
+				},
+				"certificate_number": {
+					"$ref": "#/$defs/text"
+				},
+				"date_of_deposit": {
+					"$ref": "#/$defs/date"
+				}
+			},
+			"required": [
+				"tax_deducted",
+				"tax_deposited"
+			]
+		},
+		"flag": {
+			"type": "boolean"
+		},
+		"responsible_person": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/text"
+				},
+				"designation": {
+					"$ref": "#/$defs/text"
+				},
+				"pan": {
+					"$ref": "#/$defs/text"
+				},
+				"address": {
+					"$ref": "#/$defs/responsible_person_address"
+				},
+				"email": {
+					"$ref": "#/$defs/text"
+				},
+				"phone_country_code": {
+					"$ref": "#/$defs/text"
+				},
+				"phone_number": {
+					"$ref": "#/$defs/text"
+				}
+			}
+		},
+		"responsible_person_address": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"flat": {
+					"$ref": "#/$defs/text"
+				},
+				"post_office": {
+					"$ref": "#/$defs/text"
+				},
+				"road": {
+					"$ref": "#/$defs/text"
+				},
+				"area": {
+					"$ref": "#/$defs/text"
+				},
+				"district": {
+					"$ref": "#/$defs/text"
+				},
+				"state": {
+					"$ref": "#/$defs/code"
+				},
+				"pincode": {
+					"$ref": "#/$defs/text"
+				},
+				"country": {
+					"$ref": "#/$defs/text"
+				}
+			}
+		},
+		"statement_138": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"deductor": {
+					"$ref": "#/$defs/deductor"
+				},
+				"responsible_person": {
+					"$ref": "#/$defs/responsible_person"
+				},
+				"previous_statement_filed": {
+					"$ref": "#/$defs/flag"
+				},
+				"previous_receipt_number": {
+					"$ref": "#/$defs/text"
+				},
+				"challans": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/challan_138"
+					}
+				}
+			},
+			"required": [
+				"challans"
+			]
+		},
+		"text": {
+			"type": "string",
+			"pattern": "^[^\\^\\r\\n]*$"
+		}
+	}
+}
