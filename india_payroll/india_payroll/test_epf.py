@@ -85,6 +85,7 @@ _TEST_EMAILS = [
 	"test_epf_relieved_after_revision@indiapayroll.com",
 	"test_epf_between_ceilings@indiapayroll.com",
 	"test_epf_joined_mid_period@indiapayroll.com",
+	"test_epf_joined_mid_month_register@indiapayroll.com",
 	"test_epf_employer_on_slip@indiapayroll.com",
 	"test_epf_employer_lop@indiapayroll.com",
 	"test_epf_employer_ctc@indiapayroll.com",
@@ -571,6 +572,51 @@ class TestEPF(HRMSTestSuite):
 
 		self.assertLess(slip.payment_days, slip.total_working_days)
 		self.assertEqual(self._amount(slip, "deductions", EPF_EMPLOYEE_COMPONENT), 2_360)
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_epf": 1, "enable_professional_tax": 0, "enable_esic": 0, "enable_lwf": 0},
+	)
+	def test_joined_mid_month_is_in_register_and_ecr(self):
+		"""An assignment dated on the joining day, 7 Sept 2026, covers the 1-30 Sept slip."""
+		from india_payroll.india_payroll.report.employee_provident_fund_register.employee_provident_fund_register import (
+			execute,
+			get_ecr_file,
+		)
+
+		email = "test_epf_joined_mid_month_register@indiapayroll.com"
+		employee = make_employee(email, company="_Test Company")
+		frappe.db.set_value(
+			"Employee",
+			employee,
+			{"date_of_joining": "2026-09-07", "uan_number": "100000000907", "pf_name": "Mid Month Joiner"},
+		)
+
+		_, slip = self._make_salary_slip(
+			email,
+			"Test EPF Joined Mid Month Register Structure",
+			36_051.0,
+			posting_date="2026-09-30",
+			start_date="2026-09-07",
+			end_date="2026-09-30",
+		)
+		slip.start_date = "2026-09-01"
+		slip.insert()
+		slip.submit()
+
+		self.assertEqual(self._amount(slip, "deductions", EPF_EMPLOYEE_COMPONENT), 2_360)
+
+		filters = frappe._dict({"company": "_Test Company", "year": 2026, "month": "September"})
+		rows = [r for r in execute(filters)[1] if r["employee"] == employee]
+		self.assertEqual([r["employee_epf"] for r in rows], [2_360])
+		self.assertEqual(rows[0]["epf_wages"], 19_666.67)
+
+		ecr_lines = [
+			line.split("#~#")
+			for line in get_ecr_file(filters)["content"].splitlines()
+			if line.startswith("100000000907#~#")
+		]
+		self.assertEqual([line[6] for line in ecr_lines], ["2360"])
 
 	def test_wage_ceiling_follows_days_in_service(self):
 		"""Joining or leaving within the period weights the ceiling on the days in service."""
