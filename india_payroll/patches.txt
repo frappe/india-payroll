@@ -17,3 +17,4 @@ india_payroll.patches.v1_0.add_employer_esi_component
 india_payroll.patches.v1_0.update_eps_component_description
 india_payroll.patches.v1_0.set_tds_return_deductor_type_option
 india_payroll.patches.v1_0.exempt_professional_tax_from_income_tax
+india_payroll.patches.v1_0.add_employer_lwf_component

@@ -24,7 +24,9 @@ from india_payroll.india_payroll.esi import (
 	ESI_EMPLOYER_COMPONENT,
 	ESI_WAGE_CEILING,
 )
-from india_payroll.install import create_epf_components, create_esi_components
+from india_payroll.india_payroll.lwf import LWF_EMPLOYER_COMPONENT
+from india_payroll.install import create_epf_components, create_esi_components, create_lwf_components
+from india_payroll.patches.v1_0.add_employer_lwf_component import execute as add_employer_lwf_component
 
 _BEFORE_REVISION = "2026-04-01"
 _AFTER_REVISION = "2026-10-01"
@@ -46,15 +48,26 @@ class TestEmployerContributions(HRMSTestSuite):
 	def setUp(self):
 		create_esi_components()
 		create_epf_components()
+		create_lwf_components()
 		make_salary_component(_EARNINGS, False, ["_Test Company"])
 		frappe.db.set_single_value("Payroll Settings", "enable_esic", 1)
 		frappe.db.set_single_value("Payroll Settings", "enable_epf", 1)
+		frappe.db.set_single_value("Payroll Settings", "enable_lwf", 1)
 
-	def _make_assignment(self, email, structure_name, base, other_details=None, config=None, from_date=None):
+	def _make_assignment(
+		self,
+		email,
+		structure_name,
+		base,
+		other_details=None,
+		config=None,
+		from_date=None,
+		payroll_frequency="Monthly",
+	):
 		employee = make_employee(email, company="_Test Company")
 		structure = make_salary_structure(
 			structure_name,
-			"Monthly",
+			payroll_frequency,
 			company="_Test Company",
 			currency="INR",
 			earnings=_EARNINGS,
@@ -280,3 +293,63 @@ class TestEmployerContributions(HRMSTestSuite):
 
 		self.assertNotIn(EPF_EMPLOYER_COMPONENT, self._employer_amounts(ssa))
 		self.assertAlmostEqual(ssa.ctc, ssa.annual_gross_earning, places=2)
+
+	def _make_lwf_assignment(self, email, employment_state, payroll_frequency="Monthly", **config):
+		return self._make_assignment(
+			email,
+			f"CTC LWF {email}",
+			30_000.0,
+			config={"employment_state": employment_state, **config},
+			from_date=_BEFORE_REVISION,
+			payroll_frequency=payroll_frequency,
+		)
+
+	def test_employer_lwf_reaches_ctc_for_a_monthly_state(self):
+		ssa = self._make_lwf_assignment("ctc_lwf_monthly@indiapayroll.com", "Haryana")
+
+		self.assertEqual(self._employer_amounts(ssa), {LWF_EMPLOYER_COMPONENT: 68})
+		self.assertAlmostEqual(ssa.ctc - ssa.annual_gross_earning, 68 * 12, places=2)
+
+	def test_ctc_spreads_employer_lwf_not_due_every_month(self):
+		"""April has nothing due in either state, yet the yearly cost is in the CTC once."""
+		for state, yearly_cost in (("Odisha", 40 * 2), ("Karnataka", 100)):
+			with self.subTest(state=state):
+				ssa = self._make_lwf_assignment(f"ctc_lwf_{state.lower()}@indiapayroll.com", state)
+
+				per_month = flt(yearly_cost / 12, 2)
+				self.assertEqual(self._employer_amounts(ssa), {LWF_EMPLOYER_COMPONENT: per_month})
+				self.assertAlmostEqual(ssa.ctc - ssa.annual_gross_earning, per_month * 12, places=2)
+
+	def test_ctc_does_not_multiply_employer_lwf_in_a_due_month(self):
+		"""An assignment that starts in December must not count the annual ₹100 twelve times."""
+		ssa = self._make_lwf_assignment("ctc_lwf_december@indiapayroll.com", "Karnataka")
+		ssa.from_date = "2026-12-01"
+
+		self.assertEqual(self._employer_amounts(ssa), {LWF_EMPLOYER_COMPONENT: flt(100 / 12, 2)})
+
+	def test_ctc_employer_lwf_for_weekly_payroll(self):
+		ssa = self._make_lwf_assignment(
+			"ctc_lwf_weekly@indiapayroll.com", "Haryana", payroll_frequency="Weekly"
+		)
+
+		self.assertEqual(self._employer_amounts(ssa)[LWF_EMPLOYER_COMPONENT], flt(68 * 12 / 52, 2))
+
+	def test_no_employer_lwf_in_ctc_when_not_applicable(self):
+		exempted = self._make_lwf_assignment("ctc_lwf_exempt@indiapayroll.com", "Haryana", lwf_exempted=1)
+		no_lwf_state = self._make_lwf_assignment("ctc_lwf_none@indiapayroll.com", "Uttar Pradesh")
+		frappe.db.set_single_value("Payroll Settings", "enable_lwf", 0)
+		disabled = self._make_lwf_assignment("ctc_lwf_off@indiapayroll.com", "Haryana")
+
+		for ssa in (exempted, no_lwf_state, disabled):
+			self.assertAlmostEqual(ssa.ctc, ssa.annual_gross_earning, places=2)
+
+	def test_patch_creates_the_employer_lwf_component_once(self):
+		frappe.db.delete("Salary Component", {"name": LWF_EMPLOYER_COMPONENT})
+
+		add_employer_lwf_component()
+		add_employer_lwf_component()
+
+		components = frappe.get_all(
+			"Salary Component", filters={"salary_component": LWF_EMPLOYER_COMPONENT}, pluck="type"
+		)
+		self.assertEqual(components, ["Employer Contribution"])

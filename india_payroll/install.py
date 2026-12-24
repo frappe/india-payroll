@@ -706,7 +706,7 @@ def after_install():
 	set_job_offer_field_properties()
 	create_professional_tax_component()
 	create_esi_components()
-	create_lwf_component()
+	create_lwf_components()
 	create_epf_components()
 	create_income_tax_slabs()
 	setup_tax_exemption_categories()
@@ -784,19 +784,14 @@ def create_esi_components():
 		doc.insert(ignore_permissions=True)
 
 
-def create_lwf_component():
+def create_lwf_components():
 	"""
-	Create the Labour Welfare Fund salary component if it does not already exist.
+	Create the two Labour Welfare Fund salary components if they don't already exist.
 
-	Only the employee's flat deduction is shown on the salary slip.
-	The employer's contribution is remitted separately and is not deducted
-	from the employee's salary.
+	The employee's flat share reduces net pay; the employer's share is a cost
+	borne on top of gross and does not.
 	"""
-	if frappe.db.exists("Salary Component", "Labour Welfare Fund"):
-		return
-
-	doc = frappe.new_doc("Salary Component")
-	doc.update(
+	components = [
 		{
 			"salary_component": "Labour Welfare Fund",
 			"salary_component_abbr": "LWF",
@@ -806,9 +801,26 @@ def create_lwf_component():
 				"Employee's flat contribution to the State Labour Welfare Fund. "
 				"Amount varies by state; deduction frequency is monthly, half-yearly, or annual."
 			),
-		}
-	)
-	doc.insert(ignore_permissions=True)
+		},
+		{
+			"salary_component": "Employer Labour Welfare Fund",
+			"salary_component_abbr": "ERLWF",
+			"type": "Employer Contribution",
+			"description": (
+				"Employer's flat contribution to the State Labour Welfare Fund. "
+				"Amount varies by state; due monthly, half-yearly, or annually. "
+				"Part of CTC; does not reduce net pay."
+			),
+		},
+	]
+
+	for component in components:
+		if frappe.db.exists("Salary Component", component["salary_component"]):
+			continue
+
+		doc = frappe.new_doc("Salary Component")
+		doc.update(component)
+		doc.insert(ignore_permissions=True)
 
 
 def create_epf_components():

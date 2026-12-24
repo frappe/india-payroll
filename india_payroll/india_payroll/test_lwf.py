@@ -12,8 +12,9 @@ from hrms.payroll.doctype.salary_structure.test_salary_structure import (
 )
 from hrms.tests.utils import HRMSTestSuite
 
-from india_payroll.india_payroll.lwf import LWF_SALARY_COMPONENT, LWF_STATE_CONFIG
-from india_payroll.install import create_lwf_component
+from india_payroll.india_payroll.lwf import LWF_EMPLOYER_COMPONENT, LWF_SALARY_COMPONENT, LWF_STATE_CONFIG
+from india_payroll.india_payroll.report.lwf_register.lwf_register import execute as lwf_register
+from india_payroll.install import create_lwf_components
 
 _LWF_BASIC_COMPONENT = "LWF Test Basic"
 _LWF_TEST_EARNINGS = [
@@ -38,12 +39,18 @@ _TEST_EMAILS = [
 	"test_lwf_disabled_setting@indiapayroll.com",
 	"test_lwf_no_lwf_state@indiapayroll.com",
 	"test_lwf_net_pay@indiapayroll.com",
+	"test_lwf_employer_due@indiapayroll.com",
+	"test_lwf_employer_not_due@indiapayroll.com",
+	"test_lwf_employer_exempted@indiapayroll.com",
+	"test_lwf_employer_disabled@indiapayroll.com",
+	"test_lwf_employer_state_change@indiapayroll.com",
+	"test_lwf_employer_register@indiapayroll.com",
 ]
 
 
 class TestLWF(HRMSTestSuite):
 	def setUp(self):
-		create_lwf_component()
+		create_lwf_components()
 		self._ensure_lwf_test_component()
 		self._cleanup()
 
@@ -346,3 +353,131 @@ class TestLWF(HRMSTestSuite):
 			places=2,
 			msg="net_pay must be gross_pay minus the LWF deduction",
 		)
+
+	def _employer_amounts(self, salary_slip) -> list[float]:
+		return [
+			row.amount
+			for row in salary_slip.employer_contributions
+			if row.salary_component == LWF_EMPLOYER_COMPONENT
+		]
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 1, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_employer_share_on_slip_in_due_month(self):
+		"""
+		Odisha is half-yearly (₹20 employee, ₹40 employer). In December the slip
+		must carry both shares, and only the employee's may reduce net pay.
+		"""
+		gross = 20_000.0
+		_, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_due@indiapayroll.com",
+			"Test LWF Employer Due Structure",
+			gross_pay=gross,
+			employment_state="Odisha",
+			posting_date="2026-12-01",
+			start_date="2026-12-01",
+			end_date="2026-12-31",
+		)
+		salary_slip.insert()
+
+		self.assertEqual(self._employer_amounts(salary_slip), [40])
+		self.assertAlmostEqual(flt(salary_slip.net_pay), gross - 20, places=2)
+
+		# saving again must not add a second row
+		salary_slip.save()
+		self.assertEqual(self._employer_amounts(salary_slip), [40])
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 1, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_no_employer_share_outside_due_month(self):
+		"""CTC spreads the yearly cost, but a slip in a month with nothing due must not carry it."""
+		_, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_not_due@indiapayroll.com",
+			"Test LWF Employer Not Due Structure",
+			gross_pay=20_000.0,
+			employment_state="Odisha",
+			posting_date="2026-11-01",
+			start_date="2026-11-01",
+			end_date="2026-11-30",
+		)
+		salary_slip.insert()
+
+		self.assertEqual(self._employer_amounts(salary_slip), [])
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 1, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_exempted_employee_no_employer_share(self):
+		employee, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_exempted@indiapayroll.com",
+			"Test LWF Employer Exempted Structure",
+			gross_pay=30_000.0,
+			employment_state="Haryana",
+		)
+		self._set_ssa(employee, {"lwf_exempted": 1})
+		salary_slip.insert()
+
+		self.assertEqual(self._employer_amounts(salary_slip), [])
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 0, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_lwf_disabled_setting_no_employer_share(self):
+		_, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_disabled@indiapayroll.com",
+			"Test LWF Employer Disabled Structure",
+			gross_pay=30_000.0,
+			employment_state="Haryana",
+		)
+		salary_slip.insert()
+
+		self.assertEqual(self._employer_amounts(salary_slip), [])
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 1, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_employer_share_removed_when_state_changes(self):
+		"""A draft slip saved again after a move to a state without LWF must drop the row."""
+		employee, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_state_change@indiapayroll.com",
+			"Test LWF Employer State Change Structure",
+			gross_pay=30_000.0,
+			employment_state="Haryana",
+		)
+		salary_slip.insert()
+		self.assertEqual(self._employer_amounts(salary_slip), [68])
+
+		self._set_ssa(employee, {"employment_state": "Uttar Pradesh"})
+		salary_slip = frappe.get_doc("Salary Slip", salary_slip.name)
+		salary_slip.save()
+
+		self.assertEqual(self._employer_amounts(salary_slip), [])
+
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings",
+		{"enable_lwf": 1, "enable_professional_tax": 0, "enable_esic": 0},
+	)
+	def test_employer_share_matches_lwf_register(self):
+		employee, salary_slip = self._make_salary_slip(
+			"test_lwf_employer_register@indiapayroll.com",
+			"Test LWF Employer Register Structure",
+			gross_pay=30_000.0,
+			employment_state="Karnataka",
+			posting_date="2026-12-01",
+			start_date="2026-12-01",
+			end_date="2026-12-31",
+		)
+		salary_slip.insert()
+		salary_slip.submit()
+
+		_, data = lwf_register({"company": "_Test Company", "month": "December", "year": "2026"})
+		row = next(row for row in data if row["employee"] == employee)
+
+		self.assertEqual(self._employer_amounts(salary_slip), [row["employer_lwf"]])

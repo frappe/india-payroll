@@ -6,6 +6,8 @@ frappe.ui.form.on("Salary Structure Assignment", {
 	eps_member: refresh_compensation,
 	contribute_on_actual_pf_wage: refresh_compensation,
 	is_person_with_disability: refresh_compensation,
+	employment_state: refresh_compensation,
+	lwf_exempted: refresh_compensation,
 
 	refresh(frm) {
 		// Draft, saved assignments only (the tax regime can only be changed while draft).

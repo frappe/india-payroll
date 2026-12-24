@@ -8,6 +8,7 @@ from india_payroll.india_payroll.company_settings import is_statutory_enabled
 from india_payroll.india_payroll.utils import append_component_row, get_slip_ssa_values
 
 LWF_SALARY_COMPONENT = "Labour Welfare Fund"
+LWF_EMPLOYER_COMPONENT = "Employer Labour Welfare Fund"
 
 # State-wise Labour Welfare Fund configuration (as of May 2026)
 # Update this dict when the government notifies new rates and redeploy.
@@ -47,6 +48,8 @@ def apply_lwf(doc, method=None) -> None:
 	  • The employee's work state (from Salary Structure Assignment)
 	  • The deduction month rule for that state's frequency
 	  • Whether the employee is manually exempted (lwf_exempted field)
+
+	The employer's share is written by ``employer_contributions``.
 	"""
 	if not is_statutory_enabled("lwf", doc.company):
 		_remove_lwf_component(doc)
@@ -67,28 +70,47 @@ def apply_lwf(doc, method=None) -> None:
 		return
 
 	ssa = get_slip_ssa_values(doc, ["employment_state", "lwf_exempted"])
-	employment_state = ssa.get("employment_state")
+	state_config = _get_applicable_state_config(ssa)
 
-	if not employment_state or employment_state not in LWF_STATE_CONFIG:
-		# State has no LWF — remove any stale row from previous state
-		_remove_lwf_component(doc)
-		return
-
-	# Honour manual HR exemption set on the assignment
-	if ssa.get("lwf_exempted"):
-		_remove_lwf_component(doc)
-		return
-
-	state_config = LWF_STATE_CONFIG[employment_state]
-	payroll_month = getdate(doc.start_date).month
-
-	if not _is_deduction_month(state_config["frequency"], payroll_month):
-		# Not a deduction month — remove any stale row
+	if not state_config or not _is_deduction_month(state_config["frequency"], getdate(doc.start_date).month):
+		# No LWF for this employee, or not a deduction month — remove any stale row
 		_remove_lwf_component(doc)
 		return
 
 	employee_amount = flt(state_config["employee"], 2)
 	_update_lwf_in_salary_slip(doc, employee_amount)
+
+
+def get_employer_contributions(earnings, config, *, paid_field="amount", company=None) -> dict:
+	"""Employer LWF, keyed by component. A flat amount per state, whatever the wage.
+
+	Returns zero rather than omitting it, so a stale row gets cleared.
+
+	A slip carries the full amount in the months it is due. CTC multiplies one
+	period up to a year, so there (``periods_per_year`` is set) the yearly cost is
+	spread evenly over the periods.
+	"""
+	state_config = _get_applicable_state_config(config) if is_statutory_enabled("lwf", company) else None
+	if not state_config:
+		return {LWF_EMPLOYER_COMPONENT: 0.0}
+
+	amount = flt(state_config["employer"])
+	frequency = state_config["frequency"]
+
+	if periods_per_year := config.get("periods_per_year"):
+		times_per_year = sum(_is_deduction_month(frequency, month) for month in range(1, 13))
+		amount = amount * times_per_year / periods_per_year
+	elif not _is_deduction_month(frequency, getdate(config.get("start_date")).month):
+		amount = 0.0
+
+	return {LWF_EMPLOYER_COMPONENT: amount}
+
+
+def _get_applicable_state_config(ssa) -> dict | None:
+	"""LWF rates for the assignment's state, or None if the state has no LWF or HR exempted the employee."""
+	if ssa.get("lwf_exempted"):
+		return None
+	return LWF_STATE_CONFIG.get(ssa.get("employment_state"))
 
 
 def _is_deduction_month(frequency: str, month: int) -> bool:
