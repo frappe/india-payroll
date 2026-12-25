@@ -196,13 +196,13 @@ def get_data(filters):
 		return []
 
 	# EPF opt-in and the actual-wage rule live on the Salary Structure Assignment.
-	# Resolve the assignment effective for each slip's period.
+	# Resolve it on the slip's end date, as the slip does: a joiner's assignment starts mid-period.
 	for s in slips:
 		ssa = get_effective_ssa_values(
 			s.employee,
 			s.company,
 			s.salary_structure,
-			s.start_date,
+			s.end_date,
 			["epf_applicable", "contribute_on_actual_pf_wage", "eps_member"],
 		)
 		s["epf_applicable"] = ssa.get("epf_applicable")
